@@ -1,0 +1,28 @@
+kind = "web"
+previewPath = "/"
+title = "ErnestoNet"
+description = "Portal local de internet pré-paga ErnestoNet, com interface de clientes, administração e pacote de arquivos HotSpot e scripts para MikroTik RouterOS v7."
+version = "1.0.0"
+id = "artifacts/ernestonet"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 25134
+
+[services.development]
+run = "pnpm --filter @workspace/ernestonet run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/ernestonet", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/ernestonet/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "25134"
+BASE_PATH = "/"

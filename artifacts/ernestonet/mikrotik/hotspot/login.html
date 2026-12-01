@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>ErnestoNet — entrar</title>
+    <link rel="stylesheet" href="assets/style.css">
+  </head>
+  <body>
+    <main class="card">
+      <header class="brand">
+        <div class="logo" aria-hidden="true">E</div>
+        <div><h1>ErnestoNet</h1><p>Internet simples para o seu dia</p></div>
+      </header>
+      $(if error)<p class="notice error" role="alert">$(error)</p>$(endif)
+      <section class="plan" aria-labelledby="plan-title">
+        <p class="eyebrow">PLANO</p>
+        <h2 id="plan-title">ErnestoNet — 30 dias</h2>
+        <p>Até 3 sessões simultâneas por usuário.</p>
+        <p class="plan-price" id="plan-price">Valor não definido. Configure assets/plan-config.js antes de publicar.</p>
+      </section>
+      <h2>Entrar na internet</h2>
+      <p class="muted">Use o login e a senha fornecidos pelo administrador.</p>
+      <form name="login" action="$(link-login-only)" method="post" onsubmit="return doLogin()">
+        <input type="hidden" name="dst" value="$(link-orig-esc)">
+        <input type="hidden" name="popup" value="false">
+        <label for="username">Usuário</label>
+        <input id="username" name="username" type="text" value="$(username-esc)" autocomplete="username" required>
+        <label for="password">Senha</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button type="submit">Conectar</button>
+      </form>
+      <p class="notice">Cadastro, cobrança PIX e renovação não estão habilitados neste pacote RouterOS-only. Solicite acesso ao administrador.</p>
+      <p class="device">Este ponto de acesso pode limitar a quantidade de sessões por conta.</p>
+    </main>
+    <script src="assets/plan-config.js"></script>
+    <script>
+      (function () {
+        var price = window.ERNESTONET_PLAN_CONFIG && window.ERNESTONET_PLAN_CONFIG.priceBRL;
+        var output = document.getElementById("plan-price");
+        if (typeof price === "number" && Number.isFinite(price) && price >= 0) {
+          output.textContent = "Valor: " + new Intl.NumberFormat("pt-BR", {
+            style: "currency",
+            currency: "BRL"
+          }).format(price);
+        }
+      })();
+    </script>
+    <script src="/md5.js"></script>
+    <script>
+      function doLogin() {
+        var password = document.getElementById("password");
+        if (typeof hexMD5 !== "function") {
+          alert("Não foi possível carregar a autenticação do HotSpot. Avise o administrador.");
+          return false;
+        }
+        password.value = hexMD5("$(chap-id)" + password.value + "$(chap-challenge)");
+        return true;
+      }
+    </script>
+  </body>
+</html>

@@ -1,0 +1,23 @@
+{
+  "plan": {
+    "name": "ErnestoNet — 30 dias",
+    "durationCalendarDays": 30,
+    "priceBRL": null,
+    "currency": "BRL",
+    "maxSimultaneousSessions": 3
+  },
+  "pixGateway": {
+    "provider": "",
+    "enabled": false,
+    "createPaymentEndpoint": "",
+    "checkPaymentEndpoint": "",
+    "credentialStorage": "not-configured",
+    "notes": "Nao colocar token ou segredo neste arquivo nem em HTML/JavaScript servido pelo HotSpot."
+  },
+  "router": {
+    "hotspotInterface": "",
+    "hotspotServerName": "",
+    "hotspotProfileName": "",
+    "portalDirectory": "ernestonet"
+  }
+}

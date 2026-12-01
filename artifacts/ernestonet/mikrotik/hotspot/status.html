@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>ErnestoNet — conexão</title>
+    <link rel="stylesheet" href="assets/style.css">
+    <meta http-equiv="refresh" content="$(refresh-timeout)">
+  </head>
+  <body>
+    <main class="card">
+      <header class="brand">
+        <div class="logo" aria-hidden="true">E</div>
+        <div><h1>ErnestoNet</h1><p>Estado da conexão</p></div>
+      </header>
+      <p class="notice success">Você está conectado.</p>
+      <dl class="status">
+        <div><dt>Usuário</dt><dd>$(username)</dd></div>
+        <div><dt>Endereço IP</dt><dd>$(ip)</dd></div>
+        <div><dt>Dispositivo</dt><dd>$(mac)</dd></div>
+        <div><dt>Tempo conectado</dt><dd>$(uptime)</dd></div>
+        <div><dt>Tempo restante desta sessão</dt><dd>$(session-time-left)</dd></div>
+      </dl>
+      <p class="muted">O tempo da sessão não representa a validade em dias do plano.</p>
+      <form action="$(link-logout)" method="get">
+        <button type="submit" class="secondary-button">Sair da internet</button>
+      </form>
+    </main>
+  </body>
+</html>

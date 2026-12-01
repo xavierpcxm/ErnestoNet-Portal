@@ -1,0 +1,1 @@
+- [ErnestoNet RouterOS-only scope](ernestonet-router-only.md) — no external backend; keep the MikroTik package honest about automation the router cannot provide.

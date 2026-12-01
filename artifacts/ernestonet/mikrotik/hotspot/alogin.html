@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>ErnestoNet — conectado</title>
+    <link rel="stylesheet" href="assets/style.css">
+  </head>
+  <body>
+    <main class="card">
+      <header class="brand">
+        <div class="logo" aria-hidden="true">E</div>
+        <div><h1>ErnestoNet</h1><p>Conectado</p></div>
+      </header>
+      <p class="notice success">Login realizado. Seu acesso está ativo.</p>
+      <a class="button-link" href="$(link-status)">Ver status da conexão</a>
+    </main>
+    <script>
+      window.setTimeout(function () {
+        window.location.replace("$(link-orig-esc)");
+      }, 900);
+    </script>
+  </body>
+</html>

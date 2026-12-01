@@ -1,0 +1,83 @@
+{
+  "customers": [
+    {
+      "id": "string",
+      "name": "string",
+      "email": "string",
+      "phone": "string",
+      "hotspotUsername": "string",
+      "createdAt": "ISO-8601"
+    }
+  ],
+  "plans": [
+    {
+      "id": "ernestonet-30d",
+      "name": "ErnestoNet — 30 dias",
+      "durationCalendarDays": 30,
+      "priceCents": "integer-configurable",
+      "currency": "BRL",
+      "maxSimultaneousSessions": 3
+    }
+  ],
+  "subscriptions": [
+    {
+      "id": "string",
+      "customerId": "string",
+      "planId": "ernestonet-30d",
+      "status": "pending | active | expired | canceled",
+      "startedAt": "ISO-8601 | null",
+      "expiresAt": "ISO-8601 | null"
+    }
+  ],
+  "payments": [
+    {
+      "id": "string",
+      "customerId": "string",
+      "subscriptionId": "string",
+      "providerReference": "string",
+      "amountCents": "integer",
+      "status": "pending | paid | failed | refunded",
+      "pixCopyPaste": "private payment payload",
+      "createdAt": "ISO-8601",
+      "confirmedAt": "ISO-8601 | null"
+    }
+  ],
+  "registeredDevices": [
+    {
+      "id": "string",
+      "customerId": "string",
+      "macAddress": "string",
+      "label": "string",
+      "registeredAt": "ISO-8601",
+      "removedAt": "ISO-8601 | null"
+    }
+  ],
+  "routerSessions": [
+    {
+      "hotspotUsername": "string",
+      "macAddress": "string",
+      "ipAddress": "string",
+      "startedAt": "ISO-8601",
+      "uptime": "RouterOS duration"
+    }
+  ],
+  "adminUsers": [
+    {
+      "id": "string",
+      "username": "string",
+      "role": "admin | support",
+      "createdAt": "ISO-8601"
+    }
+  ],
+  "auditEvents": [
+    {
+      "id": "string",
+      "actorId": "string | null",
+      "action": "string",
+      "entityType": "string",
+      "entityId": "string | null",
+      "createdAt": "ISO-8601",
+      "details": "object"
+    }
+  ]
+}
