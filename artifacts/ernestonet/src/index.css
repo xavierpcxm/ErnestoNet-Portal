@@ -32,6 +32,7 @@ button, a { -webkit-tap-highlight-color: transparent; }
 .topbar { height: 76px; padding: 0 clamp(20px,5vw,76px); display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid hsl(var(--border)); background:hsl(var(--background)); }
 .brand { display:flex; align-items:center; gap:11px; color:inherit; text-decoration:none; font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:20px; letter-spacing:-.8px; }
 .brand-mark { width:34px;height:34px;border-radius:10px;background:hsl(var(--primary));color:#f7f4eb;display:grid;place-items:center;font-size:16px; }
+.brand-mark img { width:29px;height:29px;display:block; }
 .nav-links { display:flex;align-items:center;gap:8px; }
 .nav-link { text-decoration:none;color:hsl(var(--muted-foreground));font-size:13px;font-weight:700;padding:10px 13px;border-radius:7px;transition:color .18s,background .18s; }
 .nav-link:hover,.nav-link.active { color:hsl(var(--primary));background:hsl(var(--primary)/.08); }

@@ -41,6 +41,7 @@ body {
   font-size: 24px;
   font-weight: 800;
 }
+.logo img { display: block; width: 34px; height: 34px; }
 
 h1, h2, p { margin-top: 0; }
 h1 { margin-bottom: 3px; font-size: 20px; letter-spacing: -.03em; }

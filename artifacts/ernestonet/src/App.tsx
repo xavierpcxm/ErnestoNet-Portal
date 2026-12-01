@@ -6,12 +6,13 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import NotFound from '@/pages/not-found';
 import { Link, Route, Switch, useLocation, Router as WouterRouter } from 'wouter';
 import { Activity, ArrowRight, CircleHelp, Clock3, CreditCard, Gauge, Laptop, ListFilter, LockKeyhole, Monitor, Router as RouterIcon, Search, ShieldCheck, Smartphone, Users, Wifi, Wrench } from 'lucide-react';
+import ernestonetMark from '../mikrotik/hotspot/assets/ernestonet-mark.svg';
 
 const queryClient = new QueryClient();
 const adminSections = ['Visão geral', 'Clientes', 'Planos', 'Pagamentos', 'Assinaturas', 'Dispositivos', 'Usuários online', 'MikroTik', 'Logs'];
 
 function Brand() {
-  return <Link href="/" className="brand" data-testid="link-brand"><span className="brand-mark"><Wifi size={19} strokeWidth={2.5}/></span><span>ernesto<span style={{color:'hsl(var(--primary))'}}>net</span></span></Link>;
+  return <Link href="/" className="brand" data-testid="link-brand"><span className="brand-mark"><img src={ernestonetMark} alt="" /></span><span>ernesto<span style={{color:'hsl(var(--primary))'}}>net</span></span></Link>;
 }
 
 function Shell({ children }: { children: ReactNode }) {
