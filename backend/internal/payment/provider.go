@@ -118,7 +118,7 @@ func init() {
 		Implemented: true,
 		Fields: []Field{
 			{Key: "handle", Label: "InfiniteTag (sem $; necessária para consultar pagamentos)", Required: true, Type: "text"},
-			{Key: "publicURL", Label: "URL pública do portal (HTTPS)", Required: true, Type: "url"},
+			{Key: "publicURL", Label: "URL pública do portal (HTTPS; opcional ao salvar, necessária para ativar)", Type: "url"},
 			{Key: "apiKey", Label: "API key (opcional; necessária para opções do checkout)", Secret: true, Type: "password"},
 		},
 		Methods:         []MethodDefinition{{ID: "account_methods", Name: "Métodos padrão da conta InfinitePay", DefaultEnabled: true}},
@@ -127,8 +127,8 @@ func init() {
 	}, func(config Config) (Provider, error) {
 		handle := strings.TrimPrefix(strings.TrimSpace(config["handle"]), "$")
 		publicURL := strings.TrimRight(strings.TrimSpace(config["publicURL"]), "/")
-		if handle == "" || publicURL == "" {
-			return nil, errors.New("informe a InfiniteTag e a URL pública do portal")
+		if handle == "" {
+			return nil, errors.New("informe a InfiniteTag")
 		}
 		if len(handle) > 64 {
 			return nil, errors.New("a InfiniteTag deve ter no máximo 64 caracteres")
@@ -151,8 +151,10 @@ func init() {
 				ID: "infinitepay", Methods: infinitePayMethodDefinitions(),
 			}, config), config)
 		}
-		if err := provider.CheckCredentials(context.Background()); err != nil {
-			return nil, err
+		if publicURL != "" {
+			if err := provider.CheckCredentials(context.Background()); err != nil {
+				return nil, err
+			}
 		}
 		return provider, nil
 	})

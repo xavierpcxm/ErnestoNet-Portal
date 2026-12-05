@@ -381,6 +381,16 @@ func TestAdministratorLoginHasSeparateCredentialsAndSession(t *testing.T) {
 	}
 	t.Setenv("PAYMENT_CONFIG_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	settings = requestWithCookie(t, s, http.MethodPut, "/api/admin/payment-settings",
+		`{"provider":"infinitepay","credentials":{"handle":"merchant-handle-private"},"methods":[]}`, cookies[0], "")
+	if settings.Code != http.StatusOK || !strings.Contains(settings.Body.String(), `"configured":false`) {
+		t.Fatalf("InfinitePay credentials should save before the public URL is configured: status=%d body=%s", settings.Code, settings.Body.String())
+	}
+	activate := requestWithCookie(t, s, http.MethodPost, "/api/admin/payment-settings/activate",
+		`{"provider":"infinitepay"}`, cookies[0], "")
+	if activate.Code != http.StatusConflict || !strings.Contains(activate.Body.String(), "URL pública HTTPS") {
+		t.Fatalf("incomplete InfinitePay configuration was activated: status=%d body=%s", activate.Code, activate.Body.String())
+	}
+	settings = requestWithCookie(t, s, http.MethodPut, "/api/admin/payment-settings",
 		`{"provider":"infinitepay","credentials":{"handle":"merchant-handle-private","publicURL":"https://portal.example","apiKey":"inchk_unit-test-secret"},"methods":[]}`, cookies[0], "")
 	if settings.Code != http.StatusOK || !strings.Contains(settings.Body.String(), `"configured":true`) {
 		t.Fatalf("payment settings update status=%d body=%s", settings.Code, settings.Body.String())
@@ -415,7 +425,7 @@ func TestAdministratorLoginHasSeparateCredentialsAndSession(t *testing.T) {
 	if connectionTest.Code != http.StatusOK || !strings.Contains(connectionTest.Body.String(), `"networkChecked":false`) {
 		t.Fatalf("InfinitePay connection test status=%d body=%s", connectionTest.Code, connectionTest.Body.String())
 	}
-	activate := requestWithCookie(t, s, http.MethodPost, "/api/admin/payment-settings/activate",
+	activate = requestWithCookie(t, s, http.MethodPost, "/api/admin/payment-settings/activate",
 		`{"provider":"infinitepay"}`, cookies[0], "")
 	if activate.Code != http.StatusOK || !strings.Contains(activate.Body.String(), `"activeProvider":"infinitepay"`) {
 		t.Fatalf("payment provider activation status=%d body=%s", activate.Code, activate.Body.String())

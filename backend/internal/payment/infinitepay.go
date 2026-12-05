@@ -41,6 +41,9 @@ func (p *InfinitePay) CreateCharge(ctx context.Context, intent Intent) (Charge, 
 	if intent.AmountCents < 100 {
 		return Charge{}, fmt.Errorf("InfinitePay checkout requires a payment of at least R$ 1,00")
 	}
+	if err := p.CheckCredentials(ctx); err != nil {
+		return Charge{}, err
+	}
 	method := strings.TrimSpace(intent.Method)
 	if method == "" {
 		method = "hosted_checkout"
@@ -159,7 +162,10 @@ func (p *InfinitePay) CheckCredentials(context.Context) error {
 	return nil
 }
 
-func (p *InfinitePay) TestConnection(context.Context) ConnectionTest {
+func (p *InfinitePay) TestConnection(ctx context.Context) ConnectionTest {
+	if err := p.CheckCredentials(ctx); err != nil {
+		return ConnectionTest{Connected: false, NetworkChecked: false, Message: err.Error()}
+	}
 	return ConnectionTest{
 		NetworkChecked: false,
 		Message:        "Configuração local válida. Não há sandbox: o teste oficial da InfinitePay cria um link real, então este painel não fez uma chamada externa. Valide com uma cobrança controlada.",

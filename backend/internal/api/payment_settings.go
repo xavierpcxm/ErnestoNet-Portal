@@ -183,6 +183,9 @@ func (s *Server) getAdminPaymentSettings(w http.ResponseWriter) {
 				status.Configured = false
 			}
 		}
+		if definition.ID == "infinitepay" && strings.TrimSpace(config["publicURL"]) == "" {
+			status.Configured = false
+		}
 		enabled := map[string]bool{}
 		for _, id := range payment.EnabledMethods(definition, config) {
 			enabled[id] = true
@@ -382,6 +385,16 @@ func mergePaymentCredentials(existing payment.Config, credentials map[string]str
 }
 
 func validatePaymentConfig(definition payment.Definition, config payment.Config) error {
+	if err := validatePaymentConfigForSave(definition, config); err != nil {
+		return err
+	}
+	if definition.ID == "infinitepay" && strings.TrimSpace(config["publicURL"]) == "" {
+		return errors.New("informe a URL pública HTTPS do portal antes de testar ou ativar a InfinitePay")
+	}
+	return nil
+}
+
+func validatePaymentConfigForSave(definition payment.Definition, config payment.Config) error {
 	for _, field := range definition.Fields {
 		if field.Required && strings.TrimSpace(config[field.Key]) == "" {
 			return fmt.Errorf("preencha o campo obrigatório: %s", field.Label)
@@ -414,7 +427,7 @@ func (s *Server) saveAdminPaymentSettings(w http.ResponseWriter, r *http.Request
 		activeProvider = s.payment.Name()
 	}
 	config := mergePaymentCredentials(configs[input.Provider], input.Credentials, definition)
-	if err := validatePaymentConfig(definition, config); err != nil {
+	if err := validatePaymentConfigForSave(definition, config); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
@@ -466,7 +479,10 @@ func (s *Server) saveAdminPaymentSettings(w http.ResponseWriter, r *http.Request
 	}
 	s.audit("ADMIN", s.adminActorID(r), "PAYMENT_PROVIDER_CONFIGURED", "payment_provider", input.Provider,
 		r.RemoteAddr, map[string]any{"provider": input.Provider})
-	writeJSON(w, http.StatusOK, map[string]any{"provider": input.Provider, "configured": true, "activeProvider": activeProvider})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider": input.Provider, "configured": validatePaymentConfig(definition, config) == nil,
+		"activeProvider": activeProvider,
+	})
 }
 
 func encodePaymentSnapshot(provider string, config payment.Config, paymentID string) (string, error) {

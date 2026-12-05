@@ -1,6 +1,9 @@
 package payment
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 func TestProviderCatalogDoesNotMarkUnimplementedGatewaysAsAvailable(t *testing.T) {
 	status := make(map[string]bool)
@@ -70,5 +73,18 @@ func TestInfinitePayConfigExposesHostedCheckoutAndAlwaysKeepsCardEnabled(t *test
 	checkout := EnabledCheckoutMethods(definition, config)
 	if len(checkout) != 1 || checkout[0].ID != "hosted_checkout" {
 		t.Fatalf("unexpected customer checkout methods: %+v", checkout)
+	}
+}
+
+func TestInfinitePayCanBeSavedWithoutPublicURLButCannotCreateCharge(t *testing.T) {
+	provider, err := New("infinitepay", Config{"handle": "merchant-tag"})
+	if err != nil {
+		t.Fatalf("partial InfinitePay config should be saveable: %v", err)
+	}
+	if err := provider.CheckCredentials(context.Background()); err == nil {
+		t.Fatal("InfinitePay config without a public URL passed readiness validation")
+	}
+	if _, err := provider.CreateCharge(context.Background(), Intent{ID: "pay-local", AmountCents: 100}); err == nil {
+		t.Fatal("InfinitePay created a charge without a public URL")
 	}
 }

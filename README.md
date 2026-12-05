@@ -10,7 +10,7 @@ go run ./backend
 pnpm --filter @workspace/ernestonet run build
 ```
 
-Para desenvolver com o Vite, mantenha `go run ./backend` em execução e inicie o frontend em outro terminal com `pnpm --filter @workspace/ernestonet run dev`. O Vite encaminha `/api` ao backend em `http://127.0.0.1:8080`; use `ERNESTONET_API_URL` para apontar a outro endereço. Sem o backend, a interface não consegue consultar ou atualizar os dados.
+Para desenvolver com o Vite, mantenha `./scripts/run-ernestonet-local.sh` em execução e inicie o frontend em outro terminal com `pnpm --filter @workspace/ernestonet run dev`. O script carrega `.env.local` (ignorado pelo Git) antes de iniciar a API. O Vite encaminha `/api` ao backend em `http://127.0.0.1:8080`; use `ERNESTONET_API_URL` para apontar a outro endereço. Sem o backend, a interface não consegue consultar ou atualizar os dados.
 
 O backend padrão escuta em `:8080`, usa SQLite em `/var/lib/ernestonet/ernestonet.db` e serve o portal estático configurado em `ERNESTONET_STATIC`.
 
