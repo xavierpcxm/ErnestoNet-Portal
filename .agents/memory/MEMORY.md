@@ -1,1 +1,1 @@
-- [ErnestoNet RouterOS-only scope](ernestonet-router-only.md) — no external backend; keep the MikroTik package honest about automation the router cannot provide.
+- [ErnestoNet on-router architecture](ernestonet-router-only.md) — local hEX container and SQLite accepted; InfinitePay is the sole external integration.
