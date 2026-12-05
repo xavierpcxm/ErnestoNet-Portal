@@ -1,4 +1,4 @@
-import { useState, type ReactNode, type FormEvent } from 'react';
+import { useEffect, useState, type ReactNode, type FormEvent } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { Toaster } from '@/components/ui/toaster';
@@ -26,10 +26,10 @@ function Shell({ children }: { children: ReactNode }) {
         <Link href="/admin" className={`nav-link ${location === '/admin' ? 'active' : ''}`} data-testid="link-operacao">Operação</Link>
         <Link href="/instalacao" className={`nav-link ${location === '/instalacao' ? 'active' : ''}`} data-testid="link-instalacao">Instalação</Link>
       </nav>
-      <div className="local-pill" data-testid="status-local-only"><span className="local-dot"/><span>Prévia local · desconectada</span></div>
+      <div className="local-pill" data-testid="status-local-only"><span className="local-dot"/><span>Backend local</span></div>
     </header>
     {children}
-    <footer className="page footer-note"><span>ErnestoNet · internet de bairro, sem complicação.</span><span>Prévia de interface. Nenhuma conexão com roteador ou cadastro real.</span></footer>
+    <footer className="page footer-note"><span>ErnestoNet · internet de bairro, sem complicação.</span><span>Sistema executado no MikroTik ou neste ambiente de desenvolvimento.</span></footer>
   </div>;
 }
 
@@ -37,10 +37,37 @@ function AppPage() {
   const [mode, setMode] = useState<'entrar'|'cadastro'>('entrar');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  function submit(e: FormEvent<HTMLFormElement>) {
+  const [plans, setPlans] = useState<Array<{id:string;name:string;priceCents:number;durationDays:number;maxDevices:number}>>([]);
+  useEffect(() => {
+    fetch('/api/plans')
+      .then(async (response) => response.ok ? response.json() : null)
+      .then((data) => setPlans(data?.plans ?? []))
+      .catch(() => setPlans([]));
+  }, []);
+  async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setBusy(true);
-    window.setTimeout(() => { setBusy(false); setMessage(mode === 'entrar' ? 'Demonstração: o acesso não foi enviado. Esta prévia não possui autenticação.' : 'Demonstração: nenhum cadastro foi criado. O serviço não está conectado a uma base de clientes.'); }, 350);
+    setMessage('');
+    const form = new FormData(e.currentTarget);
+    const username = String(form.get('username') ?? '');
+    const password = String(form.get('password') ?? '');
+    try {
+      const response = await fetch(mode === 'cadastro' ? '/api/auth/register' : '/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(mode === 'cadastro'
+          ? { name: String(form.get('name') ?? ''), username, password, planId: plans[0]?.id }
+          : { username, password }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Não foi possível entrar.');
+      setMessage(mode === 'cadastro' ? 'Cadastro criado. Agora escolha como pagar.' : 'Acesso confirmado.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Falha ao entrar.');
+    } finally {
+      setBusy(false);
+    }
   }
   return <Shell><main className="page">
     <section className="portal-hero">
@@ -82,9 +109,9 @@ function AppPage() {
           <button className={`tab ${mode === 'cadastro' ? 'active' : ''}`} onClick={() => {setMode('cadastro');setMessage('');}} data-testid="tab-cadastro">Criar acesso</button>
         </div>
         <form onSubmit={submit}>
-          {mode === 'cadastro' && <label className="field">Seu nome<input required placeholder="Como podemos chamar você?" autoComplete="name" data-testid="input-nome"/></label>}
-          <label className="field">Usuário ou telefone<input required placeholder="Ex.: (11) 99999-0000" autoComplete="username" data-testid="input-usuario"/></label>
-          <label className="field">Senha<input required type="password" placeholder="Sua senha do HotSpot" autoComplete={mode === 'entrar'?'current-password':'new-password'} data-testid="input-senha"/></label>
+          {mode === 'cadastro' && <label className="field">Seu nome<input name="name" required placeholder="Como podemos chamar você?" autoComplete="name" data-testid="input-nome"/></label>}
+          <label className="field">Usuário ou telefone<input name="username" required placeholder="Ex.: (11) 99999-0000" autoComplete="username" data-testid="input-usuario"/></label>
+          <label className="field">Senha<input name="password" required type="password" placeholder="Sua senha do HotSpot" autoComplete={mode === 'entrar'?'current-password':'new-password'} data-testid="input-senha"/></label>
           <button type="submit" className="btn" style={{width:'100%',marginTop:4}} disabled={busy} data-testid="button-enviar-acesso">{busy?'Verificando…':mode === 'entrar'?'Entrar na internet':'Solicitar acesso'} <ArrowRight size={15}/></button>
         </form>
         {message && <div className="form-message" role="status" data-testid="status-form-demo">{message}</div>}
@@ -147,6 +174,82 @@ function AdminPage() {
   const [filter,setFilter] = useState('Todos');
   const [query,setQuery] = useState('');
   const [notice,setNotice] = useState('');
+  const [authLoading,setAuthLoading] = useState(true);
+  const [authUser,setAuthUser] = useState<{username:string;role:string}|null>(null);
+  const [loginError,setLoginError] = useState('');
+  const [dashboard,setDashboard] = useState<{
+    totals: {
+      customers:number;
+      activeCustomers:number;
+      expiredCustomers:number;
+      blockedCustomers:number;
+      activeSessions:number;
+      payments:number;
+      confirmedPayments:number;
+      pendingPayments:number;
+      routers:number;
+    };
+  } | null>(null);
+  useEffect(() => {
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then(async (response) => {
+        if (!response.ok) return null;
+        const data = await response.json();
+        return data.user as {username:string;role:string};
+      })
+      .then((user) => setAuthUser(user))
+      .catch(() => setAuthUser(null))
+      .finally(() => setAuthLoading(false));
+  }, []);
+  useEffect(() => {
+    if (!authUser) {
+      setDashboard(null);
+      return;
+    }
+    fetch('/api/admin/dashboard', { credentials:'include' })
+      .then(async (response) => response.ok ? response.json() : null)
+      .then((data) => setDashboard(data))
+      .catch(() => setDashboard(null));
+  }, [authUser]);
+  async function loginAdmin(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setLoginError('');
+    const form = new FormData(event.currentTarget);
+    try {
+      const response = await fetch('/api/auth/login', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        credentials:'include',
+        body:JSON.stringify({
+          username:String(form.get('adminUsername') ?? ''),
+          password:String(form.get('adminPassword') ?? ''),
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Não foi possível entrar.');
+      setAuthUser(data.user);
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : 'Falha ao entrar.');
+    }
+  }
+  async function logoutAdmin() {
+    await fetch('/api/auth/logout', { method:'POST', credentials:'include' });
+    setAuthUser(null);
+  }
+  if (authLoading) {
+    return <Shell><main className="page"><section className="panel" style={{maxWidth:520,margin:'80px auto'}}>Verificando sessão segura…</section></main></Shell>;
+  }
+  if (!authUser) {
+    return <Shell><main className="page"><section className="panel" style={{maxWidth:420,margin:'70px auto'}}>
+      <div className="eyebrow">Área administrativa</div><h2 style={{marginTop:9}}>Entrar na operação</h2>
+      <form onSubmit={loginAdmin}>
+        <label className="field">Usuário<input name="adminUsername" required autoComplete="username" placeholder="Usuário administrativo"/></label>
+        <label className="field">Senha<input name="adminPassword" required type="password" autoComplete="current-password" placeholder="Senha"/></label>
+        <button className="btn" type="submit" style={{width:'100%',marginTop:8}}>Entrar com segurança</button>
+      </form>
+      {loginError && <div className="form-message" role="alert">{loginError}</div>}
+    </section></main></Shell>;
+  }
   const filtered = customers.filter(c => (filter === 'Todos' || c.status === filter) && `${c.name} ${c.user}`.toLowerCase().includes(query.toLowerCase()));
   const navIcon = (name:string) => {
     if (name === 'Clientes') return <Users size={15}/>;
@@ -160,15 +263,15 @@ function AdminPage() {
     return <Gauge size={15}/>;
   };
   return <Shell><main className="page">
-    <div className="section-head"><div><div className="eyebrow">Painel do operador · preview</div><h1 style={{fontSize:'clamp(34px,4.5vw,48px)',marginBottom:8}}>Operação local</h1><p style={{fontSize:12,color:'hsl(var(--muted-foreground))',margin:0}}>Visão de demonstração para um serviço HotSpot MikroTik.</p></div><span className="demo-tag" data-testid="tag-admin-demo">Dados demonstrativos</span></div>
+    <div className="section-head"><div><div className="eyebrow">Painel administrativo · {authUser.role}</div><h1 style={{fontSize:'clamp(34px,4.5vw,48px)',marginBottom:8}}>Operação</h1><p style={{fontSize:12,color:'hsl(var(--muted-foreground))',margin:0}}>Sessão autenticada como {authUser.username}.</p></div><div style={{display:'flex',gap:8,alignItems:'center'}}><span className="demo-tag" data-testid="tag-admin-demo">Backend protegido</span><button className="btn btn-outline btn-small" type="button" onClick={logoutAdmin}>Sair</button></div></div>
     <div className="admin-layout">
       <aside className="admin-sidebar" aria-label="Seções do painel"><div className="side-title">Painel de controle</div>{adminSections.map((name)=><button key={name} className={`side-item ${section===name?'active':''}`} onClick={()=>setSection(name)} data-testid={`tab-admin-${name.toLowerCase().replaceAll(' ','-')}`}>{navIcon(name)}{name}</button>)}</aside>
       <div className="admin-content">
         <div className="metric-grid">
-          <Metric label="CLIENTES" value="128" foot="registros fictícios" icon={<Users size={14}/>}/>
-          <Metric label="ATIVOS AGORA" value="34" foot="não consultado no roteador" icon={<Wifi size={14}/>}/>
-          <Metric label="A RECEBER" value="R$ 742" foot="valores de exemplo" icon={<CreditCard size={14}/>}/>
-          <Metric label="ROTEADORES" value="0 / 1" foot="desconectado nesta prévia" icon={<RouterIcon size={14}/>}/>
+          <Metric label="CLIENTES" value={String(dashboard?.totals.customers ?? 0)} foot="total cadastrado" icon={<Users size={14}/>}/>
+          <Metric label="ATIVOS AGORA" value={String(dashboard?.totals.activeCustomers ?? 0)} foot={`${dashboard?.totals.blockedCustomers ?? 0} bloqueados · ${dashboard?.totals.expiredCustomers ?? 0} vencidos`} icon={<Wifi size={14}/>}/>
+          <Metric label="PAGAMENTOS" value={String(dashboard?.totals.pendingPayments ?? 0)} foot="pendentes · dados do banco" icon={<CreditCard size={14}/>}/>
+          <Metric label="ROTEADORES" value={`${dashboard?.totals.routers ?? 0}`} foot="roteadores cadastrados" icon={<RouterIcon size={14}/>}/>
         </div>
         {section === 'Visão geral' && <Overview onSelect={setSection}/>}
         {section === 'Clientes' && <section className="panel"><div className="section-head" style={{marginBottom:10}}><div><div className="eyebrow">Base de demonstração</div><h2 style={{marginTop:8}}>Clientes</h2></div><span className="demo-tag">4 exemplos</span></div><CustomerTools query={query} setQuery={setQuery} filter={filter} setFilter={setFilter}/><CustomerTable rows={filtered}/></section>}
@@ -189,7 +292,7 @@ function Metric({label,value,foot,icon}:{label:string;value:string;foot:string;i
   return <div className="metric-card" data-testid={`metric-${label.toLowerCase().replaceAll(' ','-')}`}><div style={{display:'flex',justifyContent:'space-between',color:'hsl(var(--primary))'}}><span className="metric-label">{label}</span>{icon}</div><div className="metric-value">{value}</div><div className="metric-foot">{foot}</div></div>;
 }
 function Overview({onSelect}:{onSelect:(s:string)=>void}) {
-  return <><section className="panel" style={{marginBottom:15}}><div className="section-head" style={{marginBottom:5}}><div><div className="eyebrow">Hoje · visão da operação</div><h2 style={{marginTop:8}}>Resumo do bairro</h2></div><span className="status pending"><span className="local-dot"/> Desconectado</span></div><div className="data-list"><div className="data-row"><span>Clientes demonstrativos</span><strong>128 registros</strong></div><div className="data-row"><span>Pagamentos pendentes (demo)</span><strong>15 registros</strong></div><div className="data-row"><span>Estado do roteador</span><strong>Sem conexão configurada</strong></div></div></section><section className="panel"><div className="section-head" style={{marginBottom:4}}><div><div className="eyebrow">Atalhos</div><h2 style={{marginTop:8}}>O que você quer consultar?</h2></div></div><div className="table-tools"><button className="btn btn-outline btn-small" onClick={()=>onSelect('Clientes')} data-testid="button-atalho-clientes"><Users size={14}/> Clientes</button><button className="btn btn-outline btn-small" onClick={()=>onSelect('MikroTik')} data-testid="button-atalho-router"><RouterIcon size={14}/> MikroTik</button><button className="btn btn-outline btn-small" onClick={()=>onSelect('Logs')} data-testid="button-atalho-logs"><ListFilter size={14}/> Logs</button></div><p style={{fontSize:10,color:'hsl(var(--muted-foreground))',marginBottom:0}}>Os números e registros são fictícios e não atualizam dados reais.</p></section></>;
+  return <><section className="panel" style={{marginBottom:15}}><div className="section-head" style={{marginBottom:5}}><div><div className="eyebrow">Visão da operação</div><h2 style={{marginTop:8}}>Resumo operacional</h2></div><span className="status pending"><span className="local-dot"/> Dados do banco</span></div><div className="data-list"><div className="data-row"><span>Clientes cadastrados</span><strong>Indicador no painel superior</strong></div><div className="data-row"><span>Pagamentos</span><strong>Status registrado no banco</strong></div><div className="data-row"><span>MikroTik</span><strong>Consulta disponível somente após configuração</strong></div></div></section><section className="panel"><div className="section-head" style={{marginBottom:4}}><div><div className="eyebrow">Atalhos</div><h2 style={{marginTop:8}}>O que você quer consultar?</h2></div></div><div className="table-tools"><button className="btn btn-outline btn-small" onClick={()=>onSelect('Clientes')} data-testid="button-atalho-clientes"><Users size={14}/> Clientes</button><button className="btn btn-outline btn-small" onClick={()=>onSelect('MikroTik')} data-testid="button-atalho-router"><RouterIcon size={14}/> MikroTik</button><button className="btn btn-outline btn-small" onClick={()=>onSelect('Logs')} data-testid="button-atalho-logs"><ListFilter size={14}/> Logs</button></div><p style={{fontSize:10,color:'hsl(var(--muted-foreground))',marginBottom:0}}>Os indicadores usam registros persistidos no backend.</p></section></>;
 }
 function CustomerTools({query,setQuery,filter,setFilter}:{query:string;setQuery:(v:string)=>void;filter:string;setFilter:(v:string)=>void}) {
   return <div className="table-tools"><label className="search-box"><Search size={14}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar cliente demo" aria-label="Buscar cliente" data-testid="input-busca-cliente"/></label>{['Todos','Ativo','Aguardando','Expirado'].map(item=><button key={item} className={`filter-btn ${filter===item?'active':''}`} onClick={()=>setFilter(item)} data-testid={`filter-cliente-${item.toLowerCase()}`}>{item}</button>)}</div>;
