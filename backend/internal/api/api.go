@@ -3,11 +3,13 @@ package api
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -39,16 +41,30 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/plans", s.plans)
 	s.mux.HandleFunc("/api/auth/register", s.register)
 	s.mux.HandleFunc("/api/auth/login", s.customerLogin)
-	s.mux.HandleFunc("/api/auth/me", s.customerMe)
+	s.mux.HandleFunc("/api/auth/me", s.adminMe)
+	s.mux.HandleFunc("/api/auth/logout", s.logout)
+	s.mux.HandleFunc("/api/customer/login", s.customerLogin)
+	s.mux.HandleFunc("/api/customer/logout", s.logout)
+	s.mux.HandleFunc("/api/customer/me", s.customerProfile)
 	s.mux.HandleFunc("/api/admin/login", s.adminLogin)
 	s.mux.HandleFunc("/api/admin/dashboard", s.adminDashboard)
+	s.mux.HandleFunc("/api/admin/logout", s.logout)
 	s.mux.HandleFunc("/api/payments/create", s.createPayment)
 	s.mux.HandleFunc("/api/payments/confirm", s.confirmPayment)
 	s.mux.HandleFunc("/api/subscriptions/expire", s.expireSubscriptions)
 
 	if _, err := os.Stat(s.staticDir); err == nil {
-		s.mux.Handle("/", http.FileServer(http.Dir(s.staticDir)))
+		s.mux.Handle("/", http.HandlerFunc(s.serveStatic))
 	}
+}
+
+func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
+	requested := filepath.Join(s.staticDir, filepath.FromSlash(strings.TrimPrefix(r.URL.Path, "/")))
+	if info, err := os.Stat(requested); err == nil && !info.IsDir() {
+		http.ServeFile(w, r, requested)
+		return
+	}
+	http.ServeFile(w, r, filepath.Join(s.staticDir, "index.html"))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -176,8 +192,17 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": "Erro ao salvar cadastro"})
 		return
 	}
+	rawToken, err := s.createSession("CUSTOMER", customerID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Cadastro salvo, mas não foi possível iniciar a sessão"})
+		return
+	}
+	setCookie(w, "ernestonet_customer", rawToken, 7*24*60*60)
 	s.audit("CUSTOMER", customerID, "CUSTOMER_REGISTERED", "customer", customerID, r.RemoteAddr, nil)
-	writeJSON(w, 201, map[string]any{"customer": map[string]any{"id": customerID, "name": in.Name, "username": in.Username}, "subscriptionId": subID})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"user":           map[string]any{"id": customerID, "name": in.Name, "username": in.Username, "role": "CUSTOMER"},
+		"subscriptionId": subID,
+	})
 }
 
 func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
@@ -189,8 +214,8 @@ func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	var id, hash, status string
-	err := s.db.QueryRow(`SELECT id,password_hash,status FROM customers WHERE username=?`, strings.ToLower(strings.TrimSpace(in.Username))).Scan(&id, &hash, &status)
+	var id, hash string
+	err := s.db.QueryRow(`SELECT id,password_hash FROM customers WHERE username=?`, strings.ToLower(strings.TrimSpace(in.Username))).Scan(&id, &hash)
 	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(in.Password)) != nil {
 		writeJSON(w, 401, map[string]any{"error": "Usuário ou senha inválidos"})
 		return
@@ -199,20 +224,183 @@ func (s *Server) customerLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) customerMe(w http.ResponseWriter, r *http.Request) {
-	cookie, err := r.Cookie("ernestonet_customer")
-	if err != nil {
-		writeJSON(w, 401, map[string]any{"error": "Não autenticado"})
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	customerID, ok := s.customerID(w, r)
+	if !ok {
 		return
 	}
 	var id, name, username string
-	err = s.db.QueryRow(`SELECT c.id,c.name,c.username FROM sessions s JOIN customers c ON c.id=s.subject_id
-		WHERE s.subject_type='CUSTOMER' AND s.token_hash=? AND s.expires_at>datetime('now')`, tokenHash(cookie.Value)).
-		Scan(&id, &name, &username)
-	if err != nil {
-		writeJSON(w, 401, map[string]any{"error": "Sessão inválida"})
+	if err := s.db.QueryRow(`SELECT id,name,username FROM customers WHERE id=?`, customerID).
+		Scan(&id, &name, &username); err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Sessão inválida"})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"customer": map[string]any{"id": id, "name": name, "username": username}})
+	writeJSON(w, http.StatusOK, map[string]any{"user": map[string]any{"id": id, "name": name, "username": username, "role": "CUSTOMER"}})
+}
+
+func (s *Server) adminMe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	cookie, err := r.Cookie("ernestonet_admin")
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Não autenticado"})
+		return
+	}
+	var id, username, role string
+	err = s.db.QueryRow(`SELECT a.id,a.username,a.role FROM sessions s JOIN admin_users a ON a.id=s.subject_id
+		WHERE s.subject_type='ADMIN' AND s.token_hash=? AND julianday(s.expires_at)>julianday('now') AND a.active=1`,
+		tokenHash(cookie.Value)).Scan(&id, &username, &role)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Sessão inválida"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": map[string]any{"id": id, "username": username, "role": role}})
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	for _, name := range []string{"ernestonet_admin", "ernestonet_customer"} {
+		if cookie, err := r.Cookie(name); err == nil {
+			_, _ = s.db.Exec(`DELETE FROM sessions WHERE token_hash=?`, tokenHash(cookie.Value))
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name: name, Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
+			Secure: os.Getenv("COOKIE_SECURE") == "true", MaxAge: -1,
+		})
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) customerID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	cookie, err := r.Cookie("ernestonet_customer")
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Entre na sua conta de cliente"})
+		return "", false
+	}
+	var id string
+	err = s.db.QueryRow(`SELECT c.id FROM sessions s JOIN customers c ON c.id=s.subject_id
+		WHERE s.subject_type='CUSTOMER' AND s.token_hash=? AND julianday(s.expires_at)>julianday('now')`,
+		tokenHash(cookie.Value)).Scan(&id)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Sessão de cliente inválida"})
+		return "", false
+	}
+	return id, true
+}
+
+func nullableString(value sql.NullString) any {
+	if !value.Valid {
+		return nil
+	}
+	return value.String
+}
+
+func (s *Server) customerProfile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	customerID, ok := s.customerID(w, r)
+	if !ok {
+		return
+	}
+	var profile struct {
+		ID, Name, Username, Status string
+		StartsAt, ExpiresAt        sql.NullString
+	}
+	err := s.db.QueryRow(`SELECT id,name,username,status,starts_at,expires_at FROM customers WHERE id=?`, customerID).
+		Scan(&profile.ID, &profile.Name, &profile.Username, &profile.Status, &profile.StartsAt, &profile.ExpiresAt)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar conta"})
+		return
+	}
+	var subscription struct {
+		PlanName   string
+		Duration   int
+		MaxDevices int
+		Status     string
+		ExpiresAt  sql.NullString
+	}
+	err = s.db.QueryRow(`SELECT p.name,p.duration_days,p.max_devices,s.status,s.expires_at
+		FROM subscriptions s JOIN plans p ON p.id=s.plan_id
+		WHERE s.customer_id=? ORDER BY s.created_at DESC LIMIT 1`, customerID).
+		Scan(&subscription.PlanName, &subscription.Duration, &subscription.MaxDevices, &subscription.Status, &subscription.ExpiresAt)
+	if err != nil && err != sql.ErrNoRows {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar assinatura"})
+		return
+	}
+	payments, err := s.db.Query(`SELECT id,amount_cents,status,created_at,confirmed_at FROM payments
+		WHERE customer_id=? ORDER BY created_at DESC LIMIT 10`, customerID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar pagamentos"})
+		return
+	}
+	defer payments.Close()
+	paymentRows := []map[string]any{}
+	for payments.Next() {
+		var id, status, createdAt string
+		var amount int64
+		var confirmedAt sql.NullString
+		if err := payments.Scan(&id, &amount, &status, &createdAt, &confirmedAt); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao ler pagamentos"})
+			return
+		}
+		paymentRows = append(paymentRows, map[string]any{
+			"id": id, "amountCents": amount, "status": status, "createdAt": createdAt,
+			"confirmedAt": nullableString(confirmedAt),
+		})
+	}
+	if err := payments.Err(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao ler pagamentos"})
+		return
+	}
+	devices, err := s.db.Query(`SELECT id,name,mac_address,active,registered_at,last_seen_at FROM devices
+		WHERE customer_id=? AND removed_at IS NULL ORDER BY registered_at DESC`, customerID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar dispositivos"})
+		return
+	}
+	defer devices.Close()
+	deviceRows := []map[string]any{}
+	for devices.Next() {
+		var id string
+		var name, mac, lastSeen sql.NullString
+		var active int
+		var registeredAt string
+		if err := devices.Scan(&id, &name, &mac, &active, &registeredAt, &lastSeen); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao ler dispositivos"})
+			return
+		}
+		deviceRows = append(deviceRows, map[string]any{
+			"id": id, "name": nullableString(name), "macAddress": nullableString(mac),
+			"active": active == 1, "registeredAt": registeredAt, "lastSeenAt": nullableString(lastSeen),
+		})
+	}
+	if err := devices.Err(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao ler dispositivos"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"customer": map[string]any{
+			"id": profile.ID, "name": profile.Name, "username": profile.Username,
+			"status": profile.Status, "startsAt": nullableString(profile.StartsAt),
+			"expiresAt": nullableString(profile.ExpiresAt),
+		},
+		"subscription": map[string]any{
+			"plan": subscription.PlanName, "durationDays": subscription.Duration,
+			"maxDevices": subscription.MaxDevices, "status": subscription.Status,
+			"expiresAt": nullableString(subscription.ExpiresAt),
+		},
+		"payments": paymentRows, "devices": deviceRows,
+	})
 }
 
 func (s *Server) adminLogin(w http.ResponseWriter, r *http.Request) {
@@ -231,21 +419,58 @@ func (s *Server) adminLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 401, map[string]any{"error": "Usuário ou senha inválidos"})
 		return
 	}
-	s.issueSession(w, r, "ADMIN", id)
+	s.issueAdminSession(w, r, id, strings.ToLower(strings.TrimSpace(in.Username)), role)
 }
 
 func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, subjectType, subjectID string) {
-	raw, _ := randomID("ses")
-	sessionID, _ := randomID("sid")
-	expires := time.Now().UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339)
-	_, _ = s.db.Exec(`INSERT INTO sessions(id,subject_type,subject_id,token_hash,expires_at) VALUES(?,?,?,?,?)`,
-		sessionID, subjectType, subjectID, tokenHash(raw), expires)
+	raw, err := s.createSession(subjectType, subjectID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível iniciar sessão"})
+		return
+	}
 	cookieName := "ernestonet_admin"
 	if subjectType == "CUSTOMER" {
 		cookieName = "ernestonet_customer"
 	}
 	setCookie(w, cookieName, raw, 7*24*60*60)
+	if subjectType == "CUSTOMER" {
+		var username string
+		_ = s.db.QueryRow(`SELECT username FROM customers WHERE id=?`, subjectID).Scan(&username)
+		writeJSON(w, 200, map[string]any{
+			"ok":   true,
+			"user": map[string]any{"id": subjectID, "username": username, "role": "CUSTOMER"},
+		})
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) createSession(subjectType, subjectID string) (string, error) {
+	raw, err := randomID("ses")
+	if err != nil {
+		return "", err
+	}
+	sessionID, err := randomID("sid")
+	if err != nil {
+		return "", err
+	}
+	expires := time.Now().UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	_, err = s.db.Exec(`INSERT INTO sessions(id,subject_type,subject_id,token_hash,expires_at) VALUES(?,?,?,?,?)`,
+		sessionID, subjectType, subjectID, tokenHash(raw), expires)
+	return raw, err
+}
+
+func (s *Server) issueAdminSession(w http.ResponseWriter, r *http.Request, adminID, username, role string) {
+	raw, err := s.createSession("ADMIN", adminID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível iniciar sessão"})
+		return
+	}
+	setCookie(w, "ernestonet_admin", raw, 7*24*60*60)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"user": map[string]any{"id": adminID, "username": username, "role": role},
+	})
 }
 
 func (s *Server) adminDashboard(w http.ResponseWriter, r *http.Request) {
@@ -275,7 +500,7 @@ func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 	}
 	var active int
 	err = s.db.QueryRow(`SELECT a.active FROM sessions s JOIN admin_users a ON a.id=s.subject_id
-		WHERE s.subject_type='ADMIN' AND s.token_hash=? AND s.expires_at>datetime('now')`, tokenHash(cookie.Value)).Scan(&active)
+		WHERE s.subject_type='ADMIN' AND s.token_hash=? AND julianday(s.expires_at)>julianday('now')`, tokenHash(cookie.Value)).Scan(&active)
 	if err != nil || active != 1 {
 		writeJSON(w, 401, map[string]any{"error": "Sessão inválida"})
 		return false
@@ -323,33 +548,62 @@ func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	customerID, ok := s.customerID(w, r)
+	if !ok {
+		return
+	}
 	var in struct {
-		CustomerID, SubscriptionID, PlanID string
+		PlanID string `json:"planId"`
 	}
 	if !readJSON(w, r, &in) {
 		return
+	}
+	if in.PlanID == "" {
+		in.PlanID = "ernestonet-30d"
 	}
 	var amount int64
 	if err := s.db.QueryRow(`SELECT price_cents FROM plans WHERE id=? AND active=1`, in.PlanID).Scan(&amount); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "Plano inválido"})
 		return
 	}
-	paymentID, _ := randomID("pay")
+	var subscriptionID string
+	err := s.db.QueryRow(`SELECT id FROM subscriptions WHERE customer_id=? AND plan_id=? AND status='PENDING'
+		ORDER BY created_at DESC LIMIT 1`, customerID, in.PlanID).Scan(&subscriptionID)
+	if err == sql.ErrNoRows {
+		subscriptionID, err = randomID("sub")
+		if err == nil {
+			_, err = s.db.Exec(`INSERT INTO subscriptions(id,customer_id,plan_id,status) VALUES(?,?,?,'PENDING')`,
+				subscriptionID, customerID, in.PlanID)
+		}
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível preparar a assinatura"})
+		return
+	}
+	paymentID, err := randomID("pay")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível criar cobrança"})
+		return
+	}
 	provider := os.Getenv("INFINITEPAY_PROVIDER")
 	if provider == "" {
 		provider = "infinitepay"
 	}
-	reference, _ := randomID("charge")
+	reference, err := randomID("charge")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível criar referência de cobrança"})
+		return
+	}
 	if _, err := s.db.Exec(`INSERT INTO payments(id,customer_id,subscription_id,plan_id,provider,provider_reference,amount_cents,status)
-		VALUES(?,?,?,?,?,?,?, 'PENDING')`, paymentID, in.CustomerID, in.SubscriptionID, in.PlanID, provider, reference, amount); err != nil {
+		VALUES(?,?,?,?,?,?,?, 'PENDING')`, paymentID, customerID, subscriptionID, in.PlanID, provider, reference, amount); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "Não foi possível criar cobrança"})
 		return
 	}
-	s.audit("CUSTOMER", in.CustomerID, "PAYMENT_CREATED", "payment", paymentID, r.RemoteAddr, nil)
+	s.audit("CUSTOMER", customerID, "PAYMENT_CREATED", "payment", paymentID, r.RemoteAddr, nil)
 	writeJSON(w, 201, map[string]any{
 		"payment": map[string]any{
 			"id": paymentID, "providerReference": reference, "amountCents": amount,
-			"status": "PENDING",
+			"status": "PENDING", "subscriptionId": subscriptionID,
 		},
 		"configured": os.Getenv("INFINITEPAY_CREATE_URL") != "" && os.Getenv("INFINITEPAY_TOKEN") != "",
 	})
@@ -358,6 +612,12 @@ func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
 func (s *Server) confirmPayment(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	secret := os.Getenv("INFINITEPAY_WEBHOOK_SECRET")
+	provided := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if secret == "" || len(secret) != len(provided) || subtle.ConstantTimeCompare([]byte(secret), []byte(provided)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Webhook de pagamento não autorizado"})
 		return
 	}
 	var in struct {
@@ -417,6 +677,9 @@ func (s *Server) confirmPayment(w http.ResponseWriter, r *http.Request) {
 func (s *Server) expireSubscriptions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.authorizeAdmin(w, r) {
 		return
 	}
 	result, err := s.db.Exec(`UPDATE subscriptions SET status='EXPIRED',updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')

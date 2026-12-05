@@ -17,16 +17,28 @@ function Brand() {
 
 function Shell({ children }: { children: ReactNode }) {
   const [location] = useLocation();
+  const [adminAuthenticated, setAdminAuthenticated] = useState(false);
+  useEffect(() => {
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then(async (response) => response.ok ? response.json() : null)
+      .then((data) => setAdminAuthenticated(Boolean(data?.user?.role)))
+      .catch(() => setAdminAuthenticated(false));
+  }, []);
+  const adminArea = location === '/admin' || location === '/instalacao';
   return <div className="app-shell">
     <header className="topbar">
       <Brand />
       <nav className="nav-links" aria-label="Navegação principal">
-        <Link href="/" className={`nav-link ${location === '/' ? 'active' : ''}`} data-testid="link-portal">Portal</Link>
-        <Link href="/cliente" className={`nav-link ${location === '/cliente' ? 'active' : ''}`} data-testid="link-cliente">Minha conta</Link>
-        <Link href="/admin" className={`nav-link ${location === '/admin' ? 'active' : ''}`} data-testid="link-operacao">Operação</Link>
-        <Link href="/instalacao" className={`nav-link ${location === '/instalacao' ? 'active' : ''}`} data-testid="link-instalacao">Instalação</Link>
+        {adminArea ? <>
+          {adminAuthenticated && <Link href="/admin" className={`nav-link ${location === '/admin' ? 'active' : ''}`} data-testid="link-operacao">Painel</Link>}
+          {adminAuthenticated && <Link href="/instalacao" className={`nav-link ${location === '/instalacao' ? 'active' : ''}`} data-testid="link-instalacao">Instalação</Link>}
+        </> : <>
+          <Link href="/" className={`nav-link ${location === '/' ? 'active' : ''}`} data-testid="link-portal">Portal</Link>
+          <Link href="/cliente" className={`nav-link ${location === '/cliente' ? 'active' : ''}`} data-testid="link-cliente">Minha conta</Link>
+          <Link href="/admin/login" className={`nav-link ${location === '/admin/login' || location === '/admin' ? 'active' : ''}`} data-testid="link-administrador">Administrador</Link>
+        </>}
       </nav>
-      <div className="local-pill" data-testid="status-local-only"><span className="local-dot"/><span>Backend local</span></div>
+      {adminArea && adminAuthenticated && <div className="local-pill" data-testid="status-local-only"><span className="local-dot"/><span>Área administrativa</span></div>}
     </header>
     {children}
     <footer className="page footer-note"><span>ErnestoNet · internet de bairro, sem complicação.</span><span>Sistema executado no MikroTik ou neste ambiente de desenvolvimento.</span></footer>
@@ -34,6 +46,7 @@ function Shell({ children }: { children: ReactNode }) {
 }
 
 function AppPage() {
+  const [, navigate] = useLocation();
   const [mode, setMode] = useState<'entrar'|'cadastro'>('entrar');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -52,7 +65,7 @@ function AppPage() {
     const username = String(form.get('username') ?? '');
     const password = String(form.get('password') ?? '');
     try {
-      const response = await fetch(mode === 'cadastro' ? '/api/auth/register' : '/api/auth/login', {
+      const response = await fetch(mode === 'cadastro' ? '/api/auth/register' : '/api/customer/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
@@ -62,7 +75,8 @@ function AppPage() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Não foi possível entrar.');
-      setMessage(mode === 'cadastro' ? 'Cadastro criado. Agora escolha como pagar.' : 'Acesso confirmado.');
+      setMessage(mode === 'cadastro' ? 'Cadastro criado.' : 'Acesso confirmado.');
+      navigate('/cliente');
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Falha ao entrar.');
     } finally {
@@ -103,7 +117,7 @@ function AppPage() {
       </div>
       <section className="panel form-panel">
         <div className="eyebrow">Acesso do cliente</div><h3 style={{marginTop:8}}>Entre na sua rede</h3>
-        <p style={{fontSize:11,color:'hsl(var(--muted-foreground))',lineHeight:1.55}}>Área demonstrativa do HotSpot. Não envia dados para nenhum serviço.</p>
+        <p style={{fontSize:11,color:'hsl(var(--muted-foreground))',lineHeight:1.55}}>Acesse somente sua própria conta de cliente.</p>
         <div className="form-switch" role="tablist">
           <button className={`tab ${mode === 'entrar' ? 'active' : ''}`} onClick={() => {setMode('entrar');setMessage('');}} data-testid="tab-entrar">Entrar</button>
           <button className={`tab ${mode === 'cadastro' ? 'active' : ''}`} onClick={() => {setMode('cadastro');setMessage('');}} data-testid="tab-cadastro">Criar acesso</button>
@@ -115,50 +129,105 @@ function AppPage() {
           <button type="submit" className="btn" style={{width:'100%',marginTop:4}} disabled={busy} data-testid="button-enviar-acesso">{busy?'Verificando…':mode === 'entrar'?'Entrar na internet':'Solicitar acesso'} <ArrowRight size={15}/></button>
         </form>
         {message && <div className="form-message" role="status" data-testid="status-form-demo">{message}</div>}
-        <p style={{fontSize:9,color:'hsl(var(--muted-foreground))',lineHeight:1.5,margin:'13px 0 0'}}><LockKeyhole size={12} style={{verticalAlign:'middle',marginRight:5}}/>Não use senha real nesta demonstração. Os campos não são salvos.</p>
+        <p style={{fontSize:9,color:'hsl(var(--muted-foreground))',lineHeight:1.5,margin:'13px 0 0'}}><LockKeyhole size={12} style={{verticalAlign:'middle',marginRight:5}}/>Seus dados ficam associados à sua conta.</p>
       </section>
     </section>
   </main></Shell>;
 }
 
 function ClientPage() {
-  const [toast, setToast] = useState('');
-  function notify(text:string) { setToast(text); window.setTimeout(()=>setToast(''),2800); }
+  type Profile = {
+    customer: {id:string;name:string;username:string;status:string;startsAt:string|null;expiresAt:string|null};
+    subscription: {plan:string;durationDays:number;maxDevices:number;status:string;expiresAt:string|null};
+    payments: Array<{id:string;amountCents:number;status:string;createdAt:string;confirmedAt:string|null}>;
+    devices: Array<{id:string;name:string|null;macAddress:string|null;active:boolean;registeredAt:string;lastSeenAt:string|null}>;
+  };
+  const [, navigate] = useLocation();
+  const [profile, setProfile] = useState<Profile|null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loginError, setLoginError] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function loadProfile() {
+    const response = await fetch('/api/customer/me', {credentials:'include'});
+    if (!response.ok) {
+      setProfile(null);
+      return;
+    }
+    setProfile(await response.json() as Profile);
+  }
+  useEffect(() => {
+    loadProfile()
+      .catch(() => setProfile(null))
+      .finally(() => setLoading(false));
+  }, []);
+  async function loginCustomer(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setLoginError('');
+    const form = new FormData(event.currentTarget);
+    try {
+      const response = await fetch('/api/customer/login', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        credentials:'include',
+        body:JSON.stringify({
+          username:String(form.get('username') ?? ''),
+          password:String(form.get('password') ?? ''),
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Não foi possível entrar.');
+      await loadProfile();
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : 'Falha ao entrar.');
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function logoutCustomer() {
+    await fetch('/api/customer/logout', {method:'POST',credentials:'include'});
+    setProfile(null);
+    navigate('/');
+  }
+  if (loading) {
+    return <Shell><main className="page"><section className="panel">Carregando sua conta…</section></main></Shell>;
+  }
+  if (!profile) {
+    return <Shell><main className="page"><section className="panel form-panel" style={{maxWidth:440,margin:'60px auto'}}>
+      <div className="eyebrow">Área exclusiva do cliente</div><h2 style={{marginTop:9}}>Entre na sua conta</h2>
+      <form onSubmit={loginCustomer}>
+        <label className="field">Usuário<input name="username" required autoComplete="username"/></label>
+        <label className="field">Senha<input name="password" type="password" required autoComplete="current-password"/></label>
+        <button className="btn" type="submit" disabled={busy} style={{width:'100%'}}>{busy?'Entrando…':'Entrar'}</button>
+      </form>
+      {loginError && <div className="form-message" role="alert">{loginError}</div>}
+      <p style={{fontSize:11,color:'hsl(var(--muted-foreground))'}}>Esta área mostra somente os dados da conta autenticada.</p>
+    </section></main></Shell>;
+  }
+  const {customer,subscription,payments,devices} = profile;
+  const date = (value:string|null) => value ? new Date(value).toLocaleDateString('pt-BR') : '—';
   return <Shell><main className="page">
-    <div className="client-hero"><div><div className="eyebrow">Área do cliente · prévia</div><h1 style={{fontSize:'clamp(33px,4.8vw,50px)'}}>Olá, Marina.</h1><p className="lede" style={{fontSize:13,marginBottom:0}}>Um resumo da sua conexão ErnestoNet. Os dados abaixo são fictícios e servem apenas para demonstrar a interface.</p></div><span className="demo-tag" data-testid="tag-demo-cliente">Conta de exemplo · demo</span></div>
+    <div className="client-hero"><div><div className="eyebrow">Minha conta</div><h1 style={{fontSize:'clamp(33px,4.8vw,50px)'}}>Olá, {customer.name}.</h1><p className="lede" style={{fontSize:13,marginBottom:0}}>Aqui aparecem somente as informações vinculadas à sua conta.</p></div><button className="btn btn-outline btn-small" onClick={logoutCustomer}>Sair</button></div>
     <div className="client-grid">
       <section className="panel validity" data-testid="card-validade">
-        <div className="eyebrow">Seu plano atual</div><h2>ErnestoNet — 30 dias</h2><p>Ativo nesta demonstração · renova em 18 de junho</p>
-        <div className="progress-track"><div className="progress-fill"/></div>
-        <div className="progress-label"><span>19 dias restantes</span><span>11 / 30 dias usados</span></div>
-        <div style={{marginTop:28,display:'flex',alignItems:'center',gap:8,fontSize:11,color:'#d7e1d7'}}><Activity size={15}/> Validade ilustrativa, não consultada no roteador.</div>
+        <div className="eyebrow">Sua assinatura</div><h2>{subscription.plan || 'Nenhum plano'}</h2>
+        <p>Status: {subscription.status || customer.status}</p>
+        <div className="data-list"><div className="data-row"><span>Início</span><strong>{date(customer.startsAt)}</strong></div><div className="data-row"><span>Vencimento</span><strong>{date(subscription.expiresAt || customer.expiresAt)}</strong></div></div>
       </section>
       <section className="panel" data-testid="card-pagamento">
-        <div className="eyebrow">Pagamento</div><h2 style={{marginTop:12}}>Status do período</h2>
-        <div style={{margin:'18px 0'}}><span className="status pending"><Clock3 size={12}/> Aguardando configuração</span></div>
-        <div className="data-list"><div className="data-row"><span>Plano</span><strong>30 dias</strong></div><div className="data-row"><span>Preço</span><strong>Configurável</strong></div><div className="data-row"><span>PIX</span><strong>Não configurado</strong></div></div>
-        <button className="btn btn-outline btn-small" style={{marginTop:18}} onClick={()=>notify('Prévia: nenhum pagamento foi iniciado ou confirmado.')} data-testid="button-pagar-demo"><CreditCard size={14}/> Ver opções de pagamento</button>
+        <div className="eyebrow">Seus pagamentos</div><h2 style={{marginTop:12}}>Histórico</h2>
+        {payments.length ? <div className="data-list">{payments.map(payment=><div className="data-row" key={payment.id}><span>{date(payment.createdAt)} · {payment.status}</span><strong>R$ {(payment.amountCents/100).toFixed(2).replace('.',',')}</strong></div>)}</div> : <p>Nenhum pagamento registrado.</p>}
       </section>
       <section className="panel" data-testid="card-dispositivos">
-        <div className="eyebrow">Limite de aparelhos</div><h2 style={{marginTop:11}}>Seus dispositivos</h2>
-        <p style={{fontSize:11,color:'hsl(var(--muted-foreground))'}}>Até 3 sessões simultâneas no perfil HotSpot. Cadastro persistente de aparelhos não está disponível.</p>
-        <div className="slot-list">
-          <div className="slot"><div className="slot-label"><span className="slot-icon"><Smartphone size={15}/></span><span><strong>Celular da Marina</strong><br/><span style={{color:'hsl(var(--muted-foreground))',fontSize:10}}>Conectado no exemplo</span></span></div><span className="status">Sessão 1</span></div>
-          <div className="slot"><div className="slot-label"><span className="slot-icon"><Laptop size={15}/></span><span><strong>Notebook pessoal</strong><br/><span style={{color:'hsl(var(--muted-foreground))',fontSize:10}}>Conectado no exemplo</span></span></div><span className="status">Sessão 2</span></div>
-          <div className="slot"><div className="slot-label"><span className="slot-icon"><Monitor size={15}/></span><span><strong>Limite simultâneo</strong><br/><span style={{color:'hsl(var(--muted-foreground))',fontSize:10}}>Até 3 sessões no perfil</span></span></div><span className="status pending">Sessão 3</span></div>
-        </div>
-        <div className="table-tools">
-          <button className="btn btn-outline btn-small" onClick={()=>notify('Prévia: nenhuma sessão foi removida do MikroTik.')} data-testid="button-remover-dispositivo-demo">Remover sessão</button>
-          <button className="btn btn-outline btn-small" onClick={()=>notify('Prévia: nenhuma nova sessão foi adicionada ao MikroTik.')} data-testid="button-adicionar-dispositivo-demo">Adicionar sessão</button>
-        </div>
+        <div className="eyebrow">Seus dispositivos</div><h2 style={{marginTop:11}}>Aparelhos vinculados</h2>
+        <p style={{fontSize:11,color:'hsl(var(--muted-foreground))'}}>Limite do plano: {subscription.maxDevices || 0} dispositivos.</p>
+        {devices.length ? <div className="slot-list">{devices.map(device=><div className="slot" key={device.id}><div className="slot-label"><span className="slot-icon"><Monitor size={15}/></span><span><strong>{device.name || device.macAddress || 'Dispositivo'}</strong><br/><span style={{color:'hsl(var(--muted-foreground))',fontSize:10}}>{device.active?'Ativo':'Inativo'}</span></span></div><span className="status">{device.macAddress || 'MAC indisponível'}</span></div>)}</div> : <p>Nenhum dispositivo cadastrado.</p>}
       </section>
       <section className="panel" data-testid="card-detalhes-conta">
-        <div className="eyebrow">Resumo da conta</div><h2 style={{marginTop:11}}>Sem mistério.</h2>
-        <div className="data-list"><div className="data-row"><span>Cliente</span><strong>Marina Oliveira</strong></div><div className="data-row"><span>Usuário HotSpot</span><strong>marina.demo</strong></div><div className="data-row"><span>Início do período</span><strong>19 mai 2025</strong></div><div className="data-row"><span>Última conexão</span><strong>Hoje, 09:42 · exemplo</strong></div></div>
-        <button className="btn btn-outline btn-small" style={{marginTop:14}} onClick={()=>notify('Esta conta de exemplo não possui suporte conectado.')} data-testid="button-ajuda-demo"><CircleHelp size={14}/> Preciso de ajuda</button>
+        <div className="eyebrow">Seus dados</div><h2 style={{marginTop:11}}>Conta</h2>
+        <div className="data-list"><div className="data-row"><span>Nome</span><strong>{customer.name}</strong></div><div className="data-row"><span>Usuário</span><strong>{customer.username}</strong></div><div className="data-row"><span>Status</span><strong>{customer.status}</strong></div></div>
       </section>
     </div>
-    {toast && <div className="toast-msg" role="status" data-testid="toast-cliente">{toast}</div>}
   </main></Shell>;
 }
 
@@ -170,6 +239,7 @@ const customers = [
 ];
 
 function AdminPage() {
+  const [, navigate] = useLocation();
   const [section,setSection] = useState('Visão geral');
   const [filter,setFilter] = useState('Todos');
   const [query,setQuery] = useState('');
@@ -216,7 +286,7 @@ function AdminPage() {
     setLoginError('');
     const form = new FormData(event.currentTarget);
     try {
-      const response = await fetch('/api/auth/login', {
+      const response = await fetch('/api/admin/login', {
         method:'POST',
         headers:{'Content-Type':'application/json'},
         credentials:'include',
@@ -228,12 +298,13 @@ function AdminPage() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Não foi possível entrar.');
       setAuthUser(data.user);
+      navigate('/admin');
     } catch (error) {
       setLoginError(error instanceof Error ? error.message : 'Falha ao entrar.');
     }
   }
   async function logoutAdmin() {
-    await fetch('/api/auth/logout', { method:'POST', credentials:'include' });
+    await fetch('/api/admin/logout', { method:'POST', credentials:'include' });
     setAuthUser(null);
   }
   if (authLoading) {
@@ -306,6 +377,19 @@ function LogRows() {
 }
 
 function InstallPage() {
+  const [authState, setAuthState] = useState<'loading'|'allowed'|'denied'>('loading');
+  useEffect(() => {
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then(async (response) => response.ok ? response.json() : null)
+      .then((data) => setAuthState(data?.user?.role ? 'allowed' : 'denied'))
+      .catch(() => setAuthState('denied'));
+  }, []);
+  if (authState === 'loading') {
+    return <Shell><main className="page"><section className="panel" style={{maxWidth:520,margin:'80px auto'}}>Verificando autorização…</section></main></Shell>;
+  }
+  if (authState !== 'allowed') {
+    return <NotFound />;
+  }
   return <Shell><main className="page">
     <div className="eyebrow">MikroTik-only · guia do operador</div><h1 style={{maxWidth:760}}>Do protótipo ao HotSpot real.</h1><p className="lede">Esta interface é uma prévia local. O RouterOS pode servir páginas estáticas do HotSpot, mas esta aplicação React não fala com roteadores, gateway PIX ou banco de clientes.</p>
     <div className="warning-panel" style={{marginTop:26}} data-testid="notice-sem-integracao"><strong>Antes de começar:</strong> nada nesta página cria usuários, ativa pagamentos ou altera um MikroTik. Planeje uma implantação separada e teste em equipamento de laboratório.</div>
@@ -333,6 +417,7 @@ function Router() {
     <Route path="/" component={AppPage}/>
     <Route path="/cliente" component={ClientPage}/>
     <Route path="/admin" component={AdminPage}/>
+    <Route path="/admin/login" component={AdminPage}/>
     <Route path="/instalacao" component={InstallPage}/>
     <Route component={NotFound}/>
   </Switch></RoutedErrorBoundary>;
