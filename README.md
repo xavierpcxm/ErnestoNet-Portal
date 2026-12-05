@@ -14,6 +14,10 @@ Para desenvolver com o Vite, mantenha `go run ./backend` em execução e inicie 
 
 O backend padrão escuta em `:8080`, usa SQLite em `/var/lib/ernestonet/ernestonet.db` e serve o portal estático configurado em `ERNESTONET_STATIC`.
 
+No painel administrativo, a aba **Meios de pagamento** apresenta os adaptadores registrados como cards, permite salvar e testar configurações, habilitar métodos compatíveis e escolher um provedor principal sem reiniciar o serviço. Atualmente, Mercado Pago (PIX) e InfinitePay (checkout hospedado) têm adaptadores; Efí Bank, PagBank e Asaas aparecem como não implementados e não podem ser ativados. O teste do Mercado Pago consulta a API; a InfinitePay não oferece neste fluxo um teste seguro sem criar uma cobrança, então a tela exige validação controlada.
+
+As credenciais são criptografadas no SQLite; configure `PAYMENT_CONFIG_ENCRYPTION_KEY` no ambiente do backend antes de salvar segredos. Cobranças pendentes preservam a configuração original, o provedor, a identificação da configuração e o método para continuarem verificáveis após a troca ou desativação. O modo de múltiplos provedores está desabilitado. Para adicionar um gateway, implemente e registre um adaptador seguindo `payment.Provider`; não há configuração genérica por URL nem ativação de gateways sem integração real.
+
 ## Hardware
 
 - A imagem de container é compilada para `linux/arm64`.

@@ -9,7 +9,7 @@ import { Activity, ArrowRight, CircleHelp, Clock3, CreditCard, Gauge, Laptop, Li
 import ernestonetMark from '../mikrotik/hotspot/assets/ernestonet-mark.svg';
 
 const queryClient = new QueryClient();
-const adminSections = ['Visão geral', 'Clientes', 'Planos', 'Pagamentos', 'Assinaturas', 'Dispositivos', 'Usuários online', 'MikroTik', 'Logs', 'Configurações'];
+const adminSections = ['Visão geral', 'Clientes', 'Planos', 'Pagamentos', 'Meios de pagamento', 'Assinaturas', 'Dispositivos', 'Usuários online', 'MikroTik', 'Logs', 'Configurações'];
 
 function Brand() {
   return <Link href="/" className="brand" data-testid="link-brand"><span className="brand-mark"><img src={ernestonetMark} alt="" /></span><span>ernesto<span style={{color:'hsl(var(--primary))'}}>net</span></span></Link>;
@@ -139,15 +139,21 @@ function ClientPage() {
   type Profile = {
     customer: {id:string;name:string;username:string;status:string;startsAt:string|null;expiresAt:string|null};
     subscription: {planId:string;plan:string;durationDays:number;maxDevices:number;status:string;expiresAt:string|null};
-    payments: Array<{id:string;amountCents:number;status:string;createdAt:string;confirmedAt:string|null}>;
+    payments: Array<{id:string;provider:string;method:string;amountCents:number;status:string;createdAt:string;confirmedAt:string|null}>;
     devices: Array<{id:string;name:string|null;macAddress:string|null;active:boolean;registeredAt:string;lastSeenAt:string|null}>;
   };
-  type PixPayment = {id:string;amountCents:number;provider:string;pixCopyPaste:string;qrCodeBase64:string};
+  type CustomerPayment = {
+    id:string;amountCents:number;provider:string;method:string;pixCopyPaste:string;qrCodeBase64:string;checkoutUrl:string;
+    transactionNSU?:string;slug?:string;
+  };
+  type ClientPaymentMethod = {id:string;name:string;selectable:boolean;defaultEnabled:boolean};
   const [, navigate] = useLocation();
   const [profile, setProfile] = useState<Profile|null>(null);
   const [loading, setLoading] = useState(true);
   const [loginError, setLoginError] = useState('');
-  const [payment, setPayment] = useState<PixPayment|null>(null);
+  const [payment, setPayment] = useState<CustomerPayment|null>(null);
+  const [paymentMethods, setPaymentMethods] = useState<ClientPaymentMethod[]>([]);
+  const [selectedMethod, setSelectedMethod] = useState('');
   const [paymentError, setPaymentError] = useState('');
   const [paymentBusy, setPaymentBusy] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -163,6 +169,16 @@ function ClientPage() {
     loadProfile()
       .catch(() => setProfile(null))
       .finally(() => setLoading(false));
+  }, []);
+  useEffect(() => {
+    fetch('/api/payments/options')
+      .then(async response => {
+        const data = await readAPIResponse(response) as {methods:ClientPaymentMethod[]};
+        if (!response.ok) throw new Error('Não foi possível carregar os métodos de pagamento.');
+        setPaymentMethods(data.methods ?? []);
+        setSelectedMethod(data.methods?.[0]?.id ?? '');
+      })
+      .catch(() => setPaymentMethods([]));
   }, []);
   async function loginCustomer(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -193,7 +209,7 @@ function ClientPage() {
     setProfile(null);
     navigate('/');
   }
-  async function createPixPayment() {
+  async function createPayment() {
     setPaymentBusy(true);
     setPaymentError('');
     try {
@@ -201,24 +217,27 @@ function ClientPage() {
         method:'POST',
         headers:{'Content-Type':'application/json'},
         credentials:'include',
-        body:JSON.stringify({planId:profile?.subscription.planId || 'ernestonet-30d'}),
+        body:JSON.stringify({planId:profile?.subscription.planId || 'ernestonet-30d',method:selectedMethod}),
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Não foi possível gerar o PIX.');
-      setPayment(data.payment as PixPayment);
+      if (!response.ok) throw new Error(data.error || 'Não foi possível gerar o pagamento.');
+      setPayment(data.payment as CustomerPayment);
     } catch (error) {
       setPaymentError(error instanceof Error ? error.message : 'Falha ao criar cobrança.');
     } finally {
       setPaymentBusy(false);
     }
   }
-  async function checkPixPayment() {
-    if (!payment) return;
+  async function checkPayment(paymentID = payment?.id, proof = {
+    transactionNsu: payment?.transactionNSU ?? '',
+    slug: payment?.slug ?? '',
+  }) {
+    if (!paymentID) return;
     setPaymentBusy(true);
     setPaymentError('');
     try {
-      const response = await fetch(`/api/customer/payments/${encodeURIComponent(payment.id)}/check`, {
-        method:'POST', credentials:'include',
+      const response = await fetch(`/api/customer/payments/${encodeURIComponent(paymentID)}/check`, {
+        method:'POST', credentials:'include', headers:{'Content-Type':'application/json'}, body:JSON.stringify(proof),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Não foi possível confirmar o pagamento.');
@@ -234,6 +253,25 @@ function ClientPage() {
       setPaymentBusy(false);
     }
   }
+  useEffect(() => {
+    if (!profile) return;
+    const params = new URLSearchParams(window.location.search);
+    const paymentID = params.get('payment_id') || params.get('order_nsu');
+    const transactionNSU = params.get('transaction_nsu');
+    const slug = params.get('slug');
+    if (!paymentID || !transactionNSU || !slug) return;
+    params.delete('payment_id');
+    params.delete('order_nsu');
+    params.delete('transaction_nsu');
+    params.delete('slug');
+    const query = params.toString();
+    window.history.replaceState(null, '', `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`);
+    setPayment({
+      id:paymentID, provider:'infinitepay', method:'hosted_checkout', amountCents:0, pixCopyPaste:'', qrCodeBase64:'', checkoutUrl:'',
+      transactionNSU, slug,
+    });
+    void checkPayment(paymentID, {transactionNsu:transactionNSU, slug});
+  }, [profile]);
   if (loading) {
     return <Shell><main className="page"><section className="panel">Carregando sua conta…</section></main></Shell>;
   }
@@ -261,13 +299,22 @@ function ClientPage() {
       </section>
       <section className="panel" data-testid="card-pagamento">
         <div className="eyebrow">Seus pagamentos</div><h2 style={{marginTop:12}}>Histórico</h2>
-        {payments.length ? <div className="data-list">{payments.map(payment=><div className="data-row" key={payment.id}><span>{date(payment.createdAt)} · {payment.status}</span><strong>R$ {(payment.amountCents/100).toFixed(2).replace('.',',')}</strong></div>)}</div> : <p>Nenhum pagamento registrado.</p>}
-        <button className="btn" type="button" disabled={paymentBusy} onClick={createPixPayment}>{paymentBusy?'Aguarde…':'Pagar por PIX'}</button>
+        {payments.length ? <div className="data-list">{payments.map(payment=><div className="data-row" key={payment.id}><span>{date(payment.createdAt)} · {payment.provider} · {payment.method || payment.status}</span><strong>R$ {(payment.amountCents/100).toFixed(2).replace('.',',')}</strong></div>)}</div> : <p>Nenhum pagamento registrado.</p>}
+        {paymentMethods.length>1
+          ? <label className="field">Método de pagamento
+              <select value={selectedMethod} onChange={event=>setSelectedMethod(event.target.value)}>
+                {paymentMethods.map(method=><option key={method.id} value={method.id}>{method.name}</option>)}
+              </select>
+            </label>
+          : paymentMethods.length===1 && <p>Método disponível: {paymentMethods[0].name}</p>}
+        <button className="btn" type="button" disabled={paymentBusy || paymentMethods.length===0} onClick={createPayment}>{paymentBusy?'Aguarde…':'Gerar pagamento'}</button>
+        {paymentMethods.length===0 && <p>Nenhum método de pagamento está habilitado no momento.</p>}
         {payment && <div className="payment-qr" style={{marginTop:16}}>
-          <p>PIX gerado por {payment.provider}. O acesso será liberado após confirmação do provedor.</p>
+          <p>Pagamento por {payment.provider} ({payment.method}). O acesso será liberado após confirmação diretamente no provedor.</p>
+          {payment.checkoutUrl && <a className="btn" href={payment.checkoutUrl} rel="noreferrer" target="_blank">Pagar no site seguro do provedor <ArrowRight size={14}/></a>}
           {payment.qrCodeBase64 && <img alt="QR Code PIX" src={`data:image/png;base64,${payment.qrCodeBase64}`} style={{width:220,height:220,objectFit:'contain',background:'#fff',padding:8,borderRadius:8}}/>}
-          <label className="field">PIX copia e cola<textarea readOnly value={payment.pixCopyPaste}/></label>
-          <button className="btn btn-outline btn-small" type="button" disabled={paymentBusy} onClick={checkPixPayment}>Já paguei — conferir pagamento</button>
+          {payment.pixCopyPaste && <label className="field">PIX copia e cola<textarea readOnly value={payment.pixCopyPaste}/></label>}
+          <button className="btn btn-outline btn-small" type="button" disabled={paymentBusy || (payment.provider === 'infinitepay' && !payment.transactionNSU)} onClick={()=>checkPayment()}>Já paguei — conferir com o provedor</button>
         </div>}
         {paymentError && <div className="form-message" role="alert">{paymentError}</div>}
       </section>
@@ -303,6 +350,274 @@ type IntegrationState = Record<string, {
   configuration?: Record<string, boolean>;
   availableProviders?: Record<string,boolean>;
 }>;
+type PaymentMethodSetting = {
+  id:string;
+  name:string;
+  selectable:boolean;
+  defaultEnabled:boolean;
+  enabled:boolean;
+};
+type PaymentProviderInfo = {
+  id:string;
+  name:string;
+  description:string;
+  implemented:boolean;
+  fields:Array<{key:string;label:string;secret:boolean;required:boolean;type:string}>;
+  methods:PaymentMethodSetting[];
+  checkoutMethods:PaymentMethodSetting[];
+  checkoutModes:string[];
+  configured:boolean;
+  active:boolean;
+  status:string;
+  storedFields:Record<string,boolean>;
+  values:Record<string,string>;
+};
+type PaymentTransaction = {
+  id:string;
+  provider:string;
+  providerAccountId:string;
+  method:string;
+  providerReference:string;
+  externalTransactionId:string;
+  amountCents:number;
+  status:string;
+  createdAt:string;
+  confirmedAt:string|null;
+};
+type IntegrationLog = {action:string;details:string;createdAt:string};
+
+async function readAPIResponse(response:Response):Promise<unknown> {
+  const body = await response.text();
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Error(`A API retornou uma resposta inválida (HTTP ${response.status}). Confirme se o backend atual está em execução.`);
+  }
+}
+
+function AdminPaymentSettings() {
+  const [providers,setProviders] = useState<PaymentProviderInfo[]>([]);
+  const [activeProvider,setActiveProvider] = useState('');
+  const [selectedProvider,setSelectedProvider] = useState('');
+  const [showConfiguration,setShowConfiguration] = useState(false);
+  const [encryptionKeyConfigured,setEncryptionKeyConfigured] = useState(false);
+  const [credentials,setCredentials] = useState<Record<string,Record<string,string>>>({});
+  const [enabledMethods,setEnabledMethods] = useState<Record<string,string[]>>({});
+  const [transactions,setTransactions] = useState<PaymentTransaction[]>([]);
+  const [integrationLogs,setIntegrationLogs] = useState<IntegrationLog[]>([]);
+  const [connectionResults,setConnectionResults] = useState<Record<string,{connected:boolean;networkChecked:boolean;message:string}>>({});
+  const [loading,setLoading] = useState(true);
+  const [busy,setBusy] = useState(false);
+  const [message,setMessage] = useState('');
+  const [error,setError] = useState('');
+  async function loadSettings() {
+    const response = await fetch('/api/admin/payment-settings',{credentials:'include'});
+    const data = await readAPIResponse(response) as {
+      providers:PaymentProviderInfo[];
+      activeProvider:string;
+      encryptionKeyConfigured:boolean;
+      transactions:PaymentTransaction[];
+      integrationLogs:IntegrationLog[];
+    };
+    if (!response.ok) throw new Error((data as {error?:string}).error || 'Não foi possível carregar os meios de pagamento.');
+    setProviders(data.providers);
+    setActiveProvider(data.activeProvider);
+    setEncryptionKeyConfigured(data.encryptionKeyConfigured);
+    setTransactions(data.transactions ?? []);
+    setIntegrationLogs(data.integrationLogs ?? []);
+    const initialCredentials:Record<string,Record<string,string>> = {};
+    const initialMethods:Record<string,string[]> = {};
+    for (const provider of data.providers) {
+      initialCredentials[provider.id] = {...provider.values};
+      initialMethods[provider.id] = provider.methods.filter(method=>method.enabled).map(method=>method.id);
+    }
+    setCredentials(initialCredentials);
+    setEnabledMethods(initialMethods);
+    setSelectedProvider(current => current || data.activeProvider || data.providers.find(provider=>provider.implemented)?.id || '');
+  }
+  useEffect(() => {
+    loadSettings()
+      .catch(loadError => setError(loadError instanceof Error ? loadError.message : 'Falha ao carregar os meios de pagamento.'))
+      .finally(() => setLoading(false));
+  }, []);
+  const selected = providers.find(provider=>provider.id===selectedProvider);
+  const active = providers.find(provider=>provider.id===activeProvider);
+  async function perform(action:()=>Promise<void>) {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await action();
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Não foi possível concluir a operação.');
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function save() {
+    if (!selected) return;
+    await perform(async()=>{
+      const response = await fetch('/api/admin/payment-settings',{
+        method:'PUT',credentials:'include',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({
+          provider:selected.id,
+          credentials:credentials[selected.id] ?? {},
+          methods:(enabledMethods[selected.id] ?? []).filter(methodID=>selected.methods.some(method=>method.id===methodID && method.selectable)),
+        }),
+      });
+      const data = await readAPIResponse(response) as {error?:string};
+      if (!response.ok) throw new Error(data.error || 'Não foi possível salvar este provedor.');
+      await loadSettings();
+      setMessage('Configuração salva. Faça o teste de conexão e ative o provedor quando estiver pronto.');
+    });
+  }
+  async function testConnection(providerID = selected?.id) {
+    if (!providerID) return;
+    const target = providers.find(provider=>provider.id===providerID);
+    if (!target?.implemented) return;
+    await perform(async()=>{
+      const response = await fetch('/api/admin/payment-settings/test',{
+        method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({provider:providerID,credentials:credentials[providerID] ?? {}}),
+      });
+      const data = await readAPIResponse(response) as {error?:string;result?:{connected:boolean;networkChecked:boolean;message:string}};
+      if (!response.ok) throw new Error(data.error || 'Não foi possível testar este provedor.');
+      if (!data.result) throw new Error('O provedor não retornou o resultado do teste.');
+      setConnectionResults(current=>({...current,[providerID]:data.result!}));
+      if (data.result.networkChecked) {
+        setProviders(current=>current.map(provider=>provider.id===providerID
+          ? {...provider,status:provider.active?'active':data.result!.connected?'connected':'error'}
+          : provider));
+      }
+    });
+  }
+  async function activate(providerID:string) {
+    const nextName = providerID ? providers.find(provider=>provider.id===providerID)?.name : '';
+    const confirmation = providerID
+      ? `Ativar ${nextName} para novas cobranças? A alteração será aplicada somente às novas cobranças. Pagamentos pendentes e transações anteriores continuarão vinculados ao provedor original.`
+      : 'Desativar o provedor de pagamento? Novas cobranças ficarão indisponíveis até outro provedor ser ativado. Pagamentos pendentes e transações anteriores continuarão vinculados ao provedor original.';
+    if (!window.confirm(confirmation)) return;
+    await perform(async()=>{
+      const response = await fetch('/api/admin/payment-settings/activate',{
+        method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({provider:providerID}),
+      });
+      const data = await readAPIResponse(response) as {error?:string;activeProvider:string};
+      if (!response.ok) throw new Error(data.error || 'Não foi possível alterar o provedor ativo.');
+      setActiveProvider(data.activeProvider);
+      await loadSettings();
+      setMessage(providerID ? `${nextName} ativo para novas cobranças.` : 'Provedor desativado; pagamentos existentes continuam preservados.');
+    });
+  }
+  function toggleMethod(methodID:string,checked:boolean) {
+    if (!selected) return;
+    setEnabledMethods(current=>{
+      const existing = new Set(current[selected.id] ?? []);
+      if (checked) existing.add(methodID); else existing.delete(methodID);
+      return {...current,[selected.id]:Array.from(existing)};
+    });
+  }
+  if (loading) return <section className="panel">Carregando configuração dos meios de pagamento…</section>;
+  return <section className="panel">
+    <div className="eyebrow">Recebimentos</div><h2 style={{marginTop:9}}>Meios de pagamento</h2>
+    <p>Gerencie os provedores integrados e escolha qual receberá as novas cobranças. A validação e a liberação continuam no backend.</p>
+    {error && <div className="form-message" role="alert">{error}</div>}
+    {message && <div className="form-message" role="status">{message}</div>}
+    {!encryptionKeyConfigured && <div className="warning-panel" style={{marginBottom:16}}>
+      Antes de salvar credenciais, configure <code>PAYMENT_CONFIG_ENCRYPTION_KEY</code> no ambiente do backend (chave Base64 de 32 bytes). Gere uma com <code>openssl rand -base64 32</code>. Os segredos são criptografados no SQLite e nunca são enviados de volta à tela.
+    </div>}
+
+    <div className="data-row" style={{margin:'18px 0 8px'}}>
+      <span>Provedor de pagamento ativo</span>
+      <strong>{active?.name ?? 'Nenhum provedor ativo'}</strong>
+    </div>
+    <p style={{fontSize:12,marginTop:0}}>
+      O provedor ativo recebe todas as novas cobranças. Trocar ou desativar não altera pagamentos pendentes nem transações anteriores.
+      {active && <> <button className="btn btn-outline btn-small" type="button" disabled={busy} onClick={()=>void activate('')}>Desativar</button></>}
+    </p>
+    <p style={{fontSize:11,color:'hsl(var(--muted-foreground))',marginBottom:18}}>
+      Modo de múltiplos provedores: futuro e desabilitado. Nenhuma distribuição automática está ativa.
+    </p>
+
+    <div style={{display:'flex',gap:10,alignItems:'flex-end',flexWrap:'wrap'}}>
+      <label className="field" style={{flex:1,minWidth:230}}>Escolha um provedor para configurar
+        <select value={selectedProvider} onChange={event=>{
+          setSelectedProvider(event.target.value);
+          setShowConfiguration(true);
+          setError('');
+          setMessage('');
+        }}>
+          {providers.map(provider=><option key={provider.id} value={provider.id} disabled={!provider.implemented}>
+            {provider.name} — {provider.status==='active'?'ativo':provider.status==='connected'?'conectado':provider.status==='error'?'com erro':provider.status==='configured'?'configurado':provider.status==='no_methods'?'sem métodos':provider.status==='unavailable'?'não implementado':'não configurado'}
+          </option>)}
+        </select>
+      </label>
+      <button className="btn btn-outline" type="button" disabled={!selected?.implemented} onClick={()=>setShowConfiguration(true)}>Configurar selecionado</button>
+    </div>
+
+    {showConfiguration && selected?.implemented && <section className="panel" style={{padding:18,margin:'16px 0 22px'}}>
+      <div className="eyebrow">Configuração de {selected.name}</div>
+      <p style={{fontSize:12}}>{selected.description}</p>
+      <h3 style={{margin:'8px 0 12px'}}>Credenciais e checkout</h3>
+      {selected.fields.map(field=><label className="field" key={field.key}>{field.label}
+        <input
+          type={field.type}
+          autoComplete="new-password"
+          value={credentials[selected.id]?.[field.key] ?? ''}
+          placeholder={field.secret && selected.storedFields[field.key]?'Já configurado — deixe em branco para manter':''}
+          onChange={event=>setCredentials(current=>({...current,[selected.id]:{...current[selected.id],[field.key]:event.target.value}}))}
+        />
+      </label>)}
+      <h4 style={{margin:'18px 0 8px'}}>Métodos de pagamento disponíveis</h4>
+      {selected.methods.map(method=><label className="field" key={method.id} style={{display:'flex',alignItems:'center',gap:10}}>
+        {method.selectable
+          ? <input type="checkbox" checked={(enabledMethods[selected.id] ?? []).includes(method.id)} onChange={event=>toggleMethod(method.id,event.target.checked)}/>
+          : <input type="checkbox" checked={method.defaultEnabled} disabled readOnly/>}
+        <span>{method.name}{!method.selectable?' — não configurável por esta integração':''}</span>
+      </label>)}
+      {selected.checkoutModes.length>0 && <p style={{fontSize:12}}>Checkout suportado: {selected.checkoutModes.join(', ')}.</p>}
+      {selected.id==='infinitepay' && <div className="warning-panel" style={{marginBottom:12}}>
+        A InfinitePay não oferece ambiente sandbox. O teste deste painel não cria uma cobrança nem confirma a conexão; a documentação informa que o teste oficial cria links reais. Valide a integração com uma cobrança controlada de pelo menos R$ 1,00.
+      </div>}
+      {connectionResults[selected.id] && <div className="form-message" role={connectionResults[selected.id].connected?'status':'alert'}>
+        {connectionResults[selected.id].message}
+        {!connectionResults[selected.id].networkChecked && ' A conexão externa não foi confirmada.'}
+      </div>}
+      <div style={{display:'flex',gap:9,flexWrap:'wrap',marginTop:14}}>
+        <button className="btn btn-outline" type="button" disabled={busy} onClick={()=>void testConnection()}>{busy?'Testando…':'Testar conexão'}</button>
+        <button className="btn" type="button" disabled={busy || !encryptionKeyConfigured} onClick={()=>void save()}>{busy?'Salvando…':'Salvar configuração'}</button>
+        {selected.configured && selected.status!=='no_methods' && !selected.active && <button className="btn" type="button" disabled={busy} onClick={()=>void activate(selected.id)}>Ativar para novas cobranças</button>}
+      </div>
+    </section>}
+
+    <details style={{marginTop:18}}>
+      <summary>Histórico de transações ({transactions.length})</summary>
+      {transactions.length===0 ? <p>Nenhuma transação registrada.</p> : <div className="slot-list" style={{marginTop:12}}>
+        {transactions.map(transaction=><div className="slot" key={transaction.id}>
+          <div style={{flex:1,minWidth:0}}>
+            <strong>{transaction.provider} · {transaction.method || 'método não informado'}</strong>
+            <div style={{fontSize:11,color:'hsl(var(--muted-foreground))',overflowWrap:'anywhere'}}>
+              {transaction.id} · conta/config. {transaction.providerAccountId || 'legada'}
+            </div>
+            <div style={{fontSize:11,color:'hsl(var(--muted-foreground))',overflowWrap:'anywhere'}}>
+              Pedido: {transaction.providerReference || 'pendente'} · Transação: {transaction.externalTransactionId || '—'}
+            </div>
+          </div>
+          <strong>R$ {(transaction.amountCents/100).toFixed(2).replace('.',',')} · {transaction.status}</strong>
+        </div>)}
+      </div>}
+    </details>
+    <details style={{marginTop:14}}>
+      <summary>Logs de integração ({integrationLogs.length})</summary>
+      {integrationLogs.length===0 ? <p>Nenhum evento de integração registrado.</p> : <div className="data-list" style={{marginTop:12}}>
+        {integrationLogs.map((log,index)=><div className="data-row" key={`${log.action}-${index}`}><span>{new Date(log.createdAt).toLocaleString('pt-BR')}</span><strong>{log.action}</strong></div>)}
+      </div>}
+    </details>
+    <div style={{fontSize:11,color:'hsl(var(--muted-foreground))',marginTop:18}}>
+      Efí Bank, PagBank e Asaas aparecem como indisponíveis porque seus adaptadores ainda não foram implementados. Adicionar um provedor exige uma integração específica com a API oficial; não basta informar uma URL.
+    </div>
+  </section>;
+}
 
 function AdminPage() {
   const [, navigate] = useLocation();
@@ -408,6 +723,7 @@ function AdminPage() {
     if (name === 'Clientes') return <Users size={15}/>;
     if (name === 'Planos') return <CreditCard size={15}/>;
     if (name === 'Pagamentos') return <CreditCard size={15}/>;
+    if (name === 'Meios de pagamento') return <CreditCard size={15}/>;
     if (name === 'Assinaturas') return <Activity size={15}/>;
     if (name === 'Dispositivos') return <Monitor size={15}/>;
     if (name === 'Usuários online') return <Wifi size={15}/>;
@@ -432,6 +748,7 @@ function AdminPage() {
         {records && section === 'Clientes' && <AdminCustomersTable rows={records.customers} onChanged={()=>setReloadKey(key=>key+1)}/>}
         {records && section === 'Planos' && <AdminPlansTable rows={records.plans} onChanged={()=>setReloadKey(key=>key+1)}/>}
         {records && section === 'Pagamentos' && <RecordTable title="Pagamentos" rows={records.payments} columns={[['customer','Cliente'],['provider','Provedor'],['providerReference','Referência'],['amountCents','Valor (centavos)'],['status','Status'],['createdAt','Criado em'],['confirmedAt','Confirmado em']]}/>}
+        {section === 'Meios de pagamento' && <AdminPaymentSettings/>}
         {records && section === 'Assinaturas' && <RecordTable title="Assinaturas" rows={records.subscriptions} columns={[['customer','Cliente'],['plan','Plano'],['status','Status'],['startsAt','Início'],['expiresAt','Vencimento'],['createdAt','Criada em']]}/>}
         {records && section === 'Dispositivos' && <RecordTable title="Dispositivos cadastrados" rows={records.devices} columns={[['customer','Cliente'],['device','Identificação'],['macAddress','MAC'],['ipAddress','IP'],['active','Ativo'],['registeredAt','Cadastro'],['lastSeenAt','Última conexão']]}/>}
         {section === 'Usuários online' && <section className="panel"><div className="eyebrow">Sessões HotSpot</div><h2 style={{marginTop:9}}>Usuários online</h2><p>Não há integração RouterOS ativa para consultar sessões online. Nenhum dado de sessão é apresentado.</p></section>}
@@ -605,7 +922,7 @@ function InstallPage() {
         {['Criar ou revisar interfaces, bridge, DHCP, DNS e firewall.','Habilitar HotSpot, configurar perfil, diretório de arquivos e política de login.','Definir usuários/perfis, limites de sessão e contabilização ou RADIUS.','Importar arquivos estáticos e testar redirecionamento em dispositivos reais.'].map((x,i)=><div className="check-item" key={x} data-testid={`terminal-item-${i+1}`}><Wrench size={15} color="hsl(var(--accent))"/><span>{x}</span></div>)}
       </section>
       <section className="panel"><div className="eyebrow">Integrações à parte</div><h2 style={{marginTop:9}}>Mapeamento por provedor</h2>
-        {['Mercado Pago PIX: cria cobrança/QR e consulta o status diretamente na API; requer token privado no backend.','InfinitePay: adaptador ainda pendente; não selecione até implementar e validar com a API oficial.','RouterOS: REST HTTPS prepara usuários HotSpot, libera após pagamento e bloqueia/desconecta ao bloquear ou expirar.','Expiração: verificação automática a cada minuto quando RouterOS está configurado.','Nunca coloque senha de roteador, chave PIX ou token em HTML, JavaScript ou localStorage.'].map((x,i)=><div className="check-item" key={x} data-testid={`integracao-item-${i+1}`}><LockKeyhole size={15} color="hsl(var(--primary))"/><span>{x}</span></div>)}
+        {['Mercado Pago PIX: cria cobrança/QR e consulta o status diretamente na API; credenciais são configuradas no painel administrativo.','InfinitePay: checkout hospedado; o backend consulta payment_check após o retorno e só libera com valor e referência conferidos.','RouterOS: REST HTTPS prepara usuários HotSpot, libera após pagamento e bloqueia/desconecta ao bloquear ou expirar.','Expiração: verificação automática a cada minuto quando RouterOS está configurado.','Outros provedores precisam de adaptador que confirme a cobrança na API oficial. Nunca coloque segredos em HTML, JavaScript ou localStorage.'].map((x,i)=><div className="check-item" key={x} data-testid={`integracao-item-${i+1}`}><LockKeyhole size={15} color="hsl(var(--primary))"/><span>{x}</span></div>)}
       </section>
     </div>
     <div style={{display:'flex',gap:10,flexWrap:'wrap',marginTop:24}}><a className="btn" href={`${import.meta.env.BASE_URL}ernestonet-mikrotik-kit.zip`} download data-testid="link-download-routeros-kit">Baixar arquivos HotSpot e scripts <ArrowRight size={14}/></a><Link href="/admin" className="btn btn-outline" data-testid="button-voltar-admin">Voltar ao painel</Link><Link href="/" className="btn btn-outline" data-testid="button-ver-portal">Ver prévia do portal</Link></div>

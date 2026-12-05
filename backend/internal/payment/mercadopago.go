@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -32,9 +33,16 @@ func NewMercadoPago(token string, client *http.Client) *MercadoPago {
 
 func (m *MercadoPago) Name() string { return "mercadopago" }
 
-func (m *MercadoPago) CreatePIX(ctx context.Context, intent Intent) (Charge, error) {
+func (m *MercadoPago) CreateCharge(ctx context.Context, intent Intent) (Charge, error) {
 	if intent.AmountCents <= 0 {
 		return Charge{}, fmt.Errorf("payment amount must be positive")
+	}
+	method := strings.TrimSpace(intent.Method)
+	if method == "" {
+		method = "pix"
+	}
+	if method != "pix" {
+		return Charge{}, fmt.Errorf("Mercado Pago method %q is not supported by this integration", method)
 	}
 	if strings.TrimSpace(intent.PayerEmail) == "" {
 		return Charge{}, fmt.Errorf("customer email is required by Mercado Pago PIX")
@@ -65,31 +73,45 @@ func (m *MercadoPago) CreatePIX(ctx context.Context, intent Intent) (Charge, err
 		return Charge{}, fmt.Errorf("Mercado Pago response is missing a payment reference or PIX QR code")
 	}
 	return Charge{
-		Reference: response.ID.String(),
-		QRText:    response.TransactionDetails.QRCode,
-		QRBase64:  response.TransactionDetails.QRCodeBase64,
+		Reference: response.ID.String(), QRText: response.TransactionDetails.QRCode,
+		QRBase64: response.TransactionDetails.QRCodeBase64, Method: method,
 	}, nil
 }
 
-func (m *MercadoPago) Verify(ctx context.Context, reference string) (Verification, error) {
+func (m *MercadoPago) Verify(ctx context.Context, reference string, _ Proof) (Verification, error) {
 	var response struct {
 		ID                json.Number `json:"id"`
 		Status            string      `json:"status"`
 		ExternalReference string      `json:"external_reference"`
 		TransactionAmount float64     `json:"transaction_amount"`
 		CurrencyID        string      `json:"currency_id"`
+		PaymentMethodID   string      `json:"payment_method_id"`
 	}
 	if err := m.request(ctx, http.MethodGet, "/v1/payments/"+url.PathEscape(reference), nil, "", &response); err != nil {
 		return Verification{}, err
 	}
 	cents := int64(math.Round(response.TransactionAmount * 100))
 	return Verification{
-		Reference:   response.ID.String(),
-		Status:      response.Status,
-		AmountCents: cents,
-		ExternalRef: response.ExternalReference,
-		Currency:    response.CurrencyID,
+		Reference: response.ID.String(), Status: response.Status, AmountCents: cents,
+		ExternalRef: response.ExternalReference, ExternalTransactionID: response.ID.String(),
+		Method: response.PaymentMethodID, Currency: response.CurrencyID,
 	}, nil
+}
+
+func (m *MercadoPago) CheckCredentials(ctx context.Context) error {
+	var response map[string]any
+	return m.request(ctx, http.MethodGet, "/users/me", nil, "", &response)
+}
+
+func (m *MercadoPago) TestConnection(ctx context.Context) ConnectionTest {
+	if err := m.CheckCredentials(ctx); err != nil {
+		var networkError *url.Error
+		if errors.As(err, &networkError) {
+			return ConnectionTest{NetworkChecked: true, Message: "Erro de comunicação com o Mercado Pago: " + networkError.Err.Error()}
+		}
+		return ConnectionTest{NetworkChecked: true, Message: "O Mercado Pago rejeitou ou não conseguiu validar as credenciais: " + err.Error()}
+	}
+	return ConnectionTest{Connected: true, NetworkChecked: true, Message: "Conexão validada com a API do Mercado Pago."}
 }
 
 func (m *MercadoPago) request(ctx context.Context, method, endpoint string, payload any, idempotencyKey string, output any) error {

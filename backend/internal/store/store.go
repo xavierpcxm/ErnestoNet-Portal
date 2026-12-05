@@ -36,17 +36,54 @@ func Migrate(db *sql.DB, migrations fs.FS) error {
 		if applied > 0 {
 			continue
 		}
-		if entry.Name() == "002_payment_qr.sql" {
-			hasQRColumn, err := hasColumn(db, "payments", "qr_code_base64")
-			if err != nil {
-				return err
+		columnMigrations := map[string]map[string]string{
+			"002_payment_qr.sql": {
+				"qr_code_base64": `ALTER TABLE payments ADD COLUMN qr_code_base64 TEXT;`,
+			},
+			"004_payment_config_snapshot.sql": {
+				"provider_config": `ALTER TABLE payments ADD COLUMN provider_config TEXT;`,
+			},
+			"005_payment_transaction_metadata.sql": {
+				"provider_account_id":     `ALTER TABLE payments ADD COLUMN provider_account_id TEXT NOT NULL DEFAULT '';`,
+				"method":                  `ALTER TABLE payments ADD COLUMN method TEXT NOT NULL DEFAULT '';`,
+				"external_transaction_id": `ALTER TABLE payments ADD COLUMN external_transaction_id TEXT NOT NULL DEFAULT '';`,
+			},
+		}
+		if columns, ok := columnMigrations[entry.Name()]; ok {
+			missing := make([]string, 0, len(columns))
+			for column := range columns {
+				columnExists, err := hasColumn(db, "payments", column)
+				if err != nil {
+					return err
+				}
+				if !columnExists {
+					missing = append(missing, column)
+				}
 			}
-			if hasQRColumn {
+			if len(missing) == 0 {
 				if _, err := db.Exec(`INSERT INTO schema_migrations(name) VALUES(?)`, entry.Name()); err != nil {
 					return err
 				}
 				continue
 			}
+			tx, err := db.Begin()
+			if err != nil {
+				return err
+			}
+			for _, column := range missing {
+				if _, err := tx.Exec(columns[column]); err != nil {
+					tx.Rollback()
+					return fmt.Errorf("migration %s: %w", entry.Name(), err)
+				}
+			}
+			if _, err := tx.Exec(`INSERT INTO schema_migrations(name) VALUES(?)`, entry.Name()); err != nil {
+				tx.Rollback()
+				return fmt.Errorf("record migration %s: %w", entry.Name(), err)
+			}
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("commit migration %s: %w", entry.Name(), err)
+			}
+			continue
 		}
 		sqlText, err := fs.ReadFile(migrations, "migrations/"+entry.Name())
 		if err != nil {

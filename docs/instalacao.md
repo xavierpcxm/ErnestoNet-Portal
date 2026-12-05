@@ -19,10 +19,10 @@ O arquivo `mikrotik/ernestonet.rsc` contém exemplos estruturais, não um script
 - `MASTER_USERNAME` e `MASTER_BOOTSTRAP_PASSWORD`: usuário e senha inicial do administrador. Use uma senha forte; não publique `.env`.
 - `ERNESTONET_DB`: caminho persistente do SQLite.
 - `COOKIE_SECURE=true`: use HTTPS para o portal.
-- `PAYMENT_PROVIDER=mercadopago` e `MERCADOPAGO_ACCESS_TOKEN`: token privado do Mercado Pago; não o coloque no frontend.
+- `PAYMENT_CONFIG_ENCRYPTION_KEY`: chave Base64 de 32 bytes para criptografar segredos configurados no painel. Gere com `openssl rand -base64 32`, mantenha o mesmo valor após reinicializações e guarde-o junto ao plano de recuperação; não o coloque no frontend.
 - `ROUTEROS_URL`, `ROUTEROS_USERNAME`, `ROUTEROS_PASSWORD`: REST HTTPS do RouterOS, com usuário de privilégios mínimos.
 - `ROUTEROS_CA_CERT`: caminho para a CA do certificado HTTPS do roteador, quando não for confiável pelo sistema.
 
-Configure o preço do plano no painel administrativo antes de receber pagamentos. Sem RouterOS configurado, o cadastro não provisiona HotSpot e a ativação/bloqueio de acesso falha explicitamente; sem Mercado Pago configurado, não é possível criar cobranças. O status de prontidão do painel informa a configuração, mas não substitui transações de teste e validação no hardware. Este ambiente de desenvolvimento não acessa o roteador nem uma conta de pagamento real.
+Configure o preço do plano e o provedor na aba **Meios de pagamento** do painel antes de receber pagamentos. Atualmente, Mercado Pago PIX e InfinitePay checkout hospedado possuem adaptadores. Configure os campos apresentados, salve, teste quando o provedor oferecer verificação segura e ative o provedor principal para novas cobranças. A troca não altera cobranças pendentes. Efí Bank, PagBank e Asaas aparecem apenas como integrações futuras e não podem receber cobranças ainda. Sem RouterOS configurado, a ativação/bloqueio de acesso falha explicitamente; sem provedor ativo e método habilitado, não é possível criar cobranças.
 
 Consulte [provedores de pagamento](./infinitepay.md) para a situação de Mercado Pago/InfinitePay e o procedimento para adicionar outros adaptadores.

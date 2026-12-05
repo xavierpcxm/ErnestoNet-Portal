@@ -1,34 +1,45 @@
 # Provedores de pagamento
 
+## Configuração pelo administrador
+
+Abra **Administrador → Meios de pagamento**, escolha um adaptador e preencha os campos solicitados. O provedor selecionado passa a receber as novas cobranças. Pagamentos pendentes preservam uma cópia criptografada das configurações usadas ao criá-los, então a troca do provedor não muda sua verificação.
+
+Antes de salvar, configure no ambiente do backend uma chave AES de 32 bytes codificada em Base64:
+
+```sh
+openssl rand -base64 32
+```
+
+Copie a saída para a variável persistente do backend. Mantenha o valor em segredo e preserve-o em backup protegido; sem a mesma chave, não será possível ler configurações nem verificar pagamentos pendentes após restaurações. Não salve essa chave no frontend ou no SQLite.
+
 ## Mercado Pago PIX
 
-O adaptador integrado cria cobranças PIX no endpoint oficial de pagamentos, recebe o QR copia-e-cola/imagem e consulta a cobrança diretamente no provedor. A liberação só ocorre quando a consulta confirmar status `approved`, referência externa, valor e moeda BRL, e o RouterOS confirmar a ativação do usuário.
+Informe o Access Token privado da conta. Ao salvar, o backend valida o token na API do Mercado Pago. O adaptador cria a cobrança PIX e consulta a API antes de liberar: exige status `approved`, ID/referência externa, valor em centavos e moeda BRL correspondentes. O QR e o copia-e-cola são exibidos ao cliente.
 
-Configure no ambiente privado do backend:
+Tokens antigos podem continuar sendo fornecidos pelo ambiente do backend:
 
 - `PAYMENT_PROVIDER=mercadopago`
 - `MERCADOPAGO_ACCESS_TOKEN=<token privado de produção>`
 
-O e-mail é solicitado no cadastro e enviado ao Mercado Pago como dado do pagador. A interface nunca recebe o access token.
+O e-mail cadastrado é enviado como dado do pagador. Quando há configuração administrativa salva, ela tem precedência sobre as variáveis antigas. Segredos configurados pelo painel são criptografados com AES-GCM no SQLite; as APIs administrativas nunca devolvem seu valor.
 
-## Como adicionar outro provedor
+## InfinitePay
 
-Os meios de pagamento implementam `backend/internal/payment.Provider`:
+Informe a InfiniteTag (com ou sem `$`) e a URL pública HTTPS deste portal. Habilite também o checkout integrado na conta InfinitePay. A API key `inchk_...` é opcional para criar links, mas necessária para aplicar opções específicas do checkout. Com a chave, o backend a envia somente no header `X-Api-Key` e omite `handle` do payload de criação; a InfiniteTag permanece configurada porque é exigida na consulta `payment_check`.
 
-- `CreatePIX(ctx, intent)` cria a cobrança e retorna referência do provedor, QR copia-e-cola e imagem Base64.
-- `Verify(ctx, reference)` consulta a API oficial e retorna referência, status, valor em centavos, moeda e referência externa local.
+O link é criado em `POST https://api.checkout.infinitepay.io/links`, com `order_nsu`, item em centavos, `redirect_url` e `webhook_url` (`/api/webhooks/infinitepay`). Com API key, o payload também configura `single_payment` e `payment_methods_enabled`. O cartão permanece sempre habilitado; o administrador pode habilitar ou desabilitar PIX no painel. O cliente usa o checkout hospedado da InfinitePay, que retorna ao portal com `order_nsu`, `slug`, `transaction_nsu` e `capture_method`.
 
-Registre uma factory com `payment.Register("nome", factory)` e selecione-a com `PAYMENT_PROVIDER=nome`. A confirmação comum valida referência externa, valor e moeda antes de ativar a assinatura e pedir ao RouterOS para liberar o HotSpot.
+O webhook InfinitePay não possui assinatura. O endpoint não confia no corpo nem em um campo `paid`: usa `order_nsu` para localizar uma cobrança ErnestoNet e consulta `POST /payment_check` com `handle`, `order_nsu`, `transaction_nsu` e `slug`. Só libera se a resposta oficial confirmar `success` e `paid`, e se a referência, o valor original e a moeda corresponderem à cobrança. `paid_amount` pode incluir taxas e não substitui o valor original. O `capture_method` confirmado pela API é salvo como método da transação. O retorno do navegador usa a mesma verificação server-side; nunca é tratado como prova.
 
-Não trate webhook não autenticado, callback do browser ou resposta do próprio cliente como prova de pagamento. Adaptadores novos precisam validar a transação pela API autenticada do provedor, suportar idempotência e ter testes para valor/moeda/referência e estados não pagos.
+A InfinitePay não fornece o mesmo QR PIX integrado do Mercado Pago neste fluxo; o cliente é enviado para o checkout hospedado. A documentação não oferece sandbox: o botão oficial “Testar API” cria um link real. O teste deste painel valida apenas a configuração local, sem criar cobranças e sem declarar conexão externa confirmada. Faça uma cobrança real controlada de pelo menos R$ 1,00 para validar a conta, o checkout, o webhook público HTTPS e o RouterOS.
 
-## InfinitePay e demais
+## Outros meios
 
-InfinitePay ainda não tem adaptador implementado. Não selecione `PAYMENT_PROVIDER=infinitepay` até que o adaptador seja desenvolvido e verificado contra a documentação/credenciais oficiais da conta. O mesmo vale para outros provedores. A arquitetura reduz o trabalho para integrar novos meios, mas não significa que todos já estejam ativos.
+Adaptadores disponíveis aparecem na lista do painel. Um novo gateway precisa de implementação em `backend/internal/payment` com `payment.Register(Definition, Factory)`, configuração tipada, `CreateCharge`, `Verify` consultando o endpoint oficial e `CheckCredentials`. A resposta verificada deve incluir referência, valor e moeda quando o provedor as oferece; o contrato comum compara referência e valor antes de ativar RouterOS. Não basta preencher uma URL arbitrária ou confiar em webhook/callback do browser.
 
-## Prontidão
+## Liberação e pendências de produção
 
-- Mercado Pago PIX: adaptador implementado e coberto com testes HTTP simulados; falta configurar credencial real e executar transações reais.
-- InfinitePay: adaptador pendente; precisa da documentação atual da API e credenciais.
-- MikroTik: ativação integrada com REST HTTPS, mas requer usuário HotSpot pré-criado no cadastro e validação no roteador real.
-- Codespace: não realiza pagamento nem altera roteador real.
+- Após a consulta aprovada, o backend ainda exige que o MikroTik confirme a liberação.
+- O preço deve estar configurado e ser maior que zero; InfinitePay exige no mínimo R$ 1,00.
+- Testes automatizados usam simuladores HTTP; antes da produção faça cobrança de valor controlado e teste o retorno em domínio HTTPS público e no RouterOS real.
+- Cobranças pendentes preservam uma cópia criptografada da configuração original do provedor.

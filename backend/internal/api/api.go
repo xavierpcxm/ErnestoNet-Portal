@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ernestonet/backend/internal/payment"
@@ -23,11 +24,47 @@ import (
 )
 
 type Server struct {
-	db        *sql.DB
-	staticDir string
-	mux       *http.ServeMux
-	router    *routeros.Client
-	payment   payment.Provider
+	db           *sql.DB
+	staticDir    string
+	mux          *http.ServeMux
+	router       *routeros.Client
+	payment      payment.Provider
+	paymentLocks keyedMutex
+}
+
+type keyedLock struct {
+	mutex sync.Mutex
+	refs  int
+}
+
+type keyedMutex struct {
+	mutex sync.Mutex
+	locks map[string]*keyedLock
+}
+
+func (m *keyedMutex) lock(key string) func() {
+	m.mutex.Lock()
+	if m.locks == nil {
+		m.locks = make(map[string]*keyedLock)
+	}
+	entry := m.locks[key]
+	if entry == nil {
+		entry = &keyedLock{}
+		m.locks[key] = entry
+	}
+	entry.refs++
+	m.mutex.Unlock()
+
+	entry.mutex.Lock()
+	return func() {
+		entry.mutex.Unlock()
+		m.mutex.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(m.locks, key)
+		}
+		m.mutex.Unlock()
+	}
 }
 
 func New(db *sql.DB, staticDir string) (*Server, error) {
@@ -65,11 +102,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/admin/dashboard", s.adminDashboard)
 	s.mux.HandleFunc("/api/admin/records", s.adminRecords)
 	s.mux.HandleFunc("/api/admin/integrations", s.adminIntegrations)
+	s.mux.HandleFunc("/api/admin/payment-settings", s.adminPaymentSettings)
+	s.mux.HandleFunc("/api/admin/payment-settings/test", s.testAdminPaymentSettings)
+	s.mux.HandleFunc("/api/admin/payment-settings/activate", s.activateAdminPaymentProvider)
 	s.mux.HandleFunc("/api/admin/customers/", s.adminCustomer)
 	s.mux.HandleFunc("/api/admin/plans/", s.adminPlan)
 	s.mux.HandleFunc("/api/admin/logout", s.logout)
 	s.mux.HandleFunc("/api/payments/create", s.createPayment)
+	s.mux.HandleFunc("/api/payments/options", s.paymentOptions)
 	s.mux.HandleFunc("/api/customer/payments/", s.checkCustomerPayment)
+	s.mux.HandleFunc("/api/webhooks/infinitepay", s.infinitePayWebhook)
 	s.mux.HandleFunc("/api/subscriptions/expire", s.expireSubscriptions)
 
 	if _, err := os.Stat(s.staticDir); err == nil {
@@ -371,7 +413,7 @@ func (s *Server) customerProfile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar assinatura"})
 		return
 	}
-	payments, err := s.db.Query(`SELECT id,amount_cents,status,created_at,confirmed_at FROM payments
+	payments, err := s.db.Query(`SELECT id,provider,method,amount_cents,status,created_at,confirmed_at FROM payments
 		WHERE customer_id=? ORDER BY created_at DESC LIMIT 10`, customerID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar pagamentos"})
@@ -380,15 +422,16 @@ func (s *Server) customerProfile(w http.ResponseWriter, r *http.Request) {
 	defer payments.Close()
 	paymentRows := []map[string]any{}
 	for payments.Next() {
-		var id, status, createdAt string
+		var id, provider, method, status, createdAt string
 		var amount int64
 		var confirmedAt sql.NullString
-		if err := payments.Scan(&id, &amount, &status, &createdAt, &confirmedAt); err != nil {
+		if err := payments.Scan(&id, &provider, &method, &amount, &status, &createdAt, &confirmedAt); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao ler pagamentos"})
 			return
 		}
 		paymentRows = append(paymentRows, map[string]any{
-			"id": id, "amountCents": amount, "status": status, "createdAt": createdAt,
+			"id": id, "provider": provider, "method": method, "amountCents": amount,
+			"status": status, "createdAt": createdAt,
 			"confirmedAt": nullableString(confirmedAt),
 		})
 	}
@@ -560,7 +603,9 @@ func (s *Server) adminRecords(w http.ResponseWriter, r *http.Request) {
 			FROM customers c ORDER BY c.created_at DESC LIMIT 500`,
 		"plans": `SELECT id,name,price_cents AS priceCents,duration_days AS durationDays,max_devices AS maxDevices,active,created_at AS createdAt
 			FROM plans ORDER BY created_at DESC LIMIT 200`,
-		"payments": `SELECT p.id,c.name AS customer,p.provider,p.provider_reference AS providerReference,p.amount_cents AS amountCents,p.status,p.created_at AS createdAt,p.confirmed_at AS confirmedAt
+		"payments": `SELECT p.id,c.name AS customer,p.provider,p.provider_account_id AS providerAccountId,p.method,
+			p.provider_reference AS providerReference,p.external_transaction_id AS externalTransactionId,
+			p.amount_cents AS amountCents,p.status,p.created_at AS createdAt,p.confirmed_at AS confirmedAt
 			FROM payments p JOIN customers c ON c.id=p.customer_id ORDER BY p.created_at DESC LIMIT 500`,
 		"subscriptions": `SELECT s.id,c.name AS customer,p.name AS plan,s.status,s.starts_at AS startsAt,s.expires_at AS expiresAt,s.created_at AS createdAt
 			FROM subscriptions s JOIN customers c ON c.id=s.customer_id JOIN plans p ON p.id=s.plan_id ORDER BY s.created_at DESC LIMIT 500`,
@@ -627,22 +672,37 @@ func (s *Server) adminIntegrations(w http.ResponseWriter, r *http.Request) {
 	if err := s.db.Ping(); err != nil {
 		dbStatus = "error"
 	}
-	paymentConfig := map[string]bool{
-		"mercadoPagoToken": strings.TrimSpace(os.Getenv("MERCADOPAGO_ACCESS_TOKEN")) != "",
+	activeProvider, configs, hasSettings, configErr := s.loadPaymentConfigurations()
+	if activeProvider == "" && !hasSettings && s.payment != nil {
+		activeProvider = s.payment.Name()
 	}
-	selectedProvider := strings.ToLower(strings.TrimSpace(os.Getenv("PAYMENT_PROVIDER")))
-	if selectedProvider == "" {
-		selectedProvider = "mercadopago"
+	paymentConfigured := false
+	paymentConfig := map[string]bool{}
+	for _, definition := range payment.Definitions() {
+		ready := true
+		for _, field := range definition.Fields {
+			configured := strings.TrimSpace(configs[definition.ID][field.Key]) != ""
+			if definition.ID == "mercadopago" && field.Key == "accessToken" && s.payment != nil && s.payment.Name() == definition.ID {
+				configured = true
+			}
+			paymentConfig[definition.ID+"."+field.Key] = configured
+			if field.Required && !configured {
+				ready = false
+			}
+		}
+		if definition.ID == activeProvider {
+			paymentConfigured = ready
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sqlite": map[string]any{
 			"implemented": true, "status": dbStatus, "detail": "Banco local ativo; não foi possível avaliar NAND ou persistência do MikroTik neste ambiente.",
 		},
 		"payments": map[string]any{
-			"implemented": true, "configured": s.payment != nil,
-			"provider": selectedProvider, "configuration": paymentConfig,
-			"availableProviders": map[string]bool{"mercadopago": true, "infinitepay": false},
-			"status":             "Mercado Pago PIX cria QR e consulta o pagamento na API oficial; novos provedores implementam a interface Provider. InfinitePay ainda precisa do adaptador próprio.",
+			"implemented": true, "configured": paymentConfigured && configErr == nil,
+			"provider": activeProvider, "configuration": paymentConfig,
+			"availableProviders": map[string]bool{"mercadopago": true, "infinitepay": true},
+			"status":             "O acesso só é liberado após consulta do pagamento ao provedor, conferência da referência e do valor e confirmação do RouterOS. Configure o recebimento na aba Meios de pagamento.",
 		},
 		"routeros": map[string]any{
 			"implemented": true, "configured": s.router != nil,
@@ -678,26 +738,36 @@ func (s *Server) adminCustomer(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if s.router == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Configure a conexão segura com RouterOS antes de remover clientes"})
-		return
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao remover cliente"})
 		return
 	}
 	defer tx.Rollback()
-	var username string
-	if err := tx.QueryRow(`SELECT username FROM customers WHERE id=?`, customerID).Scan(&username); err != nil {
+	var username, status string
+	var hasConfirmedPayment, hasActiveSubscription bool
+	if err := tx.QueryRow(`SELECT c.username,c.status,
+		EXISTS(SELECT 1 FROM payments p WHERE p.customer_id=c.id AND p.status='CONFIRMED'),
+		EXISTS(SELECT 1 FROM subscriptions sub WHERE sub.customer_id=c.id AND sub.status='ACTIVE')
+		FROM customers c WHERE c.id=?`, customerID).
+		Scan(&username, &status, &hasConfirmedPayment, &hasActiveSubscription); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cliente não encontrado"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-	defer cancel()
-	if err := s.router.RemoveUser(ctx, username); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Não foi possível remover o acesso do cliente no MikroTik; o cadastro foi mantido"})
+	localOnly := s.router == nil
+	if localOnly && (status != "PENDING" || hasConfirmedPayment || hasActiveSubscription) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "Sem conexão RouterOS, só é seguro remover clientes pendentes sem pagamentos confirmados. Configure a conexão para remover clientes com acesso ou histórico.",
+		})
 		return
+	}
+	if s.router != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		if err := s.router.RemoveUser(ctx, username); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Não foi possível remover o acesso do cliente no MikroTik; o cadastro foi mantido"})
+			return
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE subject_type='CUSTOMER' AND subject_id=?`, customerID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao remover sessões do cliente"})
@@ -721,7 +791,8 @@ func (s *Server) adminCustomer(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao confirmar remoção"})
 		return
 	}
-	s.audit("ADMIN", s.adminActorID(r), "CUSTOMER_DELETED", "customer", customerID, r.RemoteAddr, nil)
+	s.audit("ADMIN", s.adminActorID(r), "CUSTOMER_DELETED", "customer", customerID, r.RemoteAddr,
+		map[string]any{"routerOSRemoved": !localOnly})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -912,12 +983,18 @@ func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if s.payment == nil {
+	provider, providerConfig, configured, err := s.configuredPaymentProvider()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível carregar o provedor de pagamento"})
+		return
+	}
+	if provider == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Nenhum provedor de pagamento está configurado"})
 		return
 	}
 	var in struct {
 		PlanID string `json:"planId"`
+		Method string `json:"method"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -935,13 +1012,37 @@ func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "O preço do plano precisa ser configurado pelo administrador"})
 		return
 	}
-	var customerEmail string
-	if err := s.db.QueryRow(`SELECT COALESCE(email,'') FROM customers WHERE id=?`, customerID).Scan(&customerEmail); err != nil {
+	method := strings.TrimSpace(in.Method)
+	if definition, implemented := paymentDefinition(provider.Name()); implemented {
+		definition = payment.DefinitionForConfig(definition, providerConfig)
+		enabledMethods := payment.EnabledCheckoutMethods(definition, providerConfig)
+		if len(enabledMethods) == 0 {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "Nenhum método de pagamento está habilitado para o provedor ativo"})
+			return
+		}
+		if method == "" {
+			method = enabledMethods[0].ID
+		}
+		enabled := false
+		for _, enabledMethod := range enabledMethods {
+			if method == enabledMethod.ID {
+				enabled = true
+				break
+			}
+		}
+		if !enabled {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Método de pagamento indisponível"})
+			return
+		}
+	}
+	var customerName, customerEmail, customerPhone string
+	if err := s.db.QueryRow(`SELECT name,COALESCE(email,''),COALESCE(phone,'') FROM customers WHERE id=?`, customerID).
+		Scan(&customerName, &customerEmail, &customerPhone); err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Conta de cliente não encontrada"})
 		return
 	}
 	var subscriptionID string
-	err := s.db.QueryRow(`SELECT id FROM subscriptions WHERE customer_id=? AND plan_id=? AND status='PENDING'
+	err = s.db.QueryRow(`SELECT id FROM subscriptions WHERE customer_id=? AND plan_id=? AND status='PENDING'
 		ORDER BY created_at DESC LIMIT 1`, customerID, in.PlanID).Scan(&subscriptionID)
 	if err == sql.ErrNoRows {
 		subscriptionID, err = randomID("sub")
@@ -959,21 +1060,34 @@ func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível criar cobrança"})
 		return
 	}
-	provider := s.payment.Name()
-	if _, err := s.db.Exec(`INSERT INTO payments(id,customer_id,subscription_id,plan_id,provider,provider_reference,amount_cents,status)
-		VALUES(?,?,?,?,?,NULL,?, 'PENDING')`, paymentID, customerID, subscriptionID, in.PlanID, provider, amount); err != nil {
+	providerName := provider.Name()
+	var snapshotValue any
+	_, keyErr := paymentEncryptionKey()
+	if configured || len(providerConfig) > 0 && keyErr == nil {
+		snapshot, err := encodePaymentSnapshot(providerName, providerConfig, paymentID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível proteger a configuração do provedor"})
+			return
+		}
+		snapshotValue = snapshot
+	}
+	accountID := paymentAccountID(providerName, providerConfig)
+	if _, err := s.db.Exec(`INSERT INTO payments(id,customer_id,subscription_id,plan_id,provider,provider_reference,
+		amount_cents,status,provider_config,provider_account_id,method) VALUES(?,?,?,?,?,NULL,?,'PENDING',?,?,?)`,
+		paymentID, customerID, subscriptionID, in.PlanID, providerName, amount, snapshotValue, accountID, method); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "Não foi possível criar cobrança"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	charge, err := s.payment.CreatePIX(ctx, payment.Intent{
+	charge, err := provider.CreateCharge(ctx, payment.Intent{
 		ID: paymentID, AmountCents: amount,
-		Description: planName, PayerEmail: customerEmail,
+		Description: planName, PayerEmail: customerEmail, PayerName: customerName, PayerPhone: customerPhone,
+		Method: method,
 	})
 	cancel()
 	if err != nil {
 		_, _ = s.db.Exec(`UPDATE payments SET status='FAILED',updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`, paymentID)
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "O provedor não conseguiu criar o PIX; nenhuma liberação foi feita"})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "O provedor não conseguiu criar o pagamento; nenhuma liberação foi feita"})
 		return
 	}
 	if _, err := s.db.Exec(`UPDATE payments SET provider_reference=?,pix_payload=?,qr_code_base64=?,updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
@@ -981,15 +1095,47 @@ func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Cobrança criada pelo provedor, mas não foi possível registrar a referência local"})
 		return
 	}
+	if charge.Method != "" {
+		method = charge.Method
+		if _, err := s.db.Exec(`UPDATE payments SET method=? WHERE id=?`, method, paymentID); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Cobrança criada, mas não foi possível registrar o método"})
+			return
+		}
+	}
 	s.audit("CUSTOMER", customerID, "PAYMENT_CREATED", "payment", paymentID, r.RemoteAddr, nil)
 	writeJSON(w, 201, map[string]any{
 		"payment": map[string]any{
-			"id": paymentID, "provider": provider, "providerReference": charge.Reference, "amountCents": amount,
+			"id": paymentID, "provider": providerName, "providerReference": charge.Reference, "amountCents": amount,
+			"providerAccountId": accountID, "method": method,
 			"status": "PENDING", "subscriptionId": subscriptionID,
-			"pixCopyPaste": charge.QRText, "qrCodeBase64": charge.QRBase64,
+			"pixCopyPaste": charge.QRText, "qrCodeBase64": charge.QRBase64, "checkoutUrl": charge.CheckoutURL,
 		},
 		"integrationImplemented": true,
 	})
+}
+
+func (s *Server) paymentOptions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	provider, config, _, err := s.configuredPaymentProvider()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível carregar as opções de pagamento"})
+		return
+	}
+	if provider == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"provider": "", "methods": []payment.MethodDefinition{}})
+		return
+	}
+	definition, ok := paymentDefinition(provider.Name())
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"provider": provider.Name(), "methods": []payment.MethodDefinition{}})
+		return
+	}
+	definition = payment.DefinitionForConfig(definition, config)
+	methods := payment.EnabledCheckoutMethods(definition, config)
+	writeJSON(w, http.StatusOK, map[string]any{"provider": provider.Name(), "methods": methods})
 }
 
 func (s *Server) checkCustomerPayment(w http.ResponseWriter, r *http.Request) {
@@ -1001,21 +1147,95 @@ func (s *Server) checkCustomerPayment(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if s.payment == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Nenhum provedor de pagamento está configurado"})
-		return
-	}
 	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/customer/payments/"), "/"), "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] != "check" {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Pagamento não encontrado"})
 		return
 	}
 	paymentID := parts[0]
+	var proof payment.Proof
+	if r.ContentLength > 0 {
+		var input struct {
+			TransactionNSU string `json:"transactionNsu"`
+			Slug           string `json:"slug"`
+		}
+		if !readJSON(w, r, &input) {
+			return
+		}
+		proof = payment.Proof{TransactionNSU: input.TransactionNSU, Slug: input.Slug}
+	}
+	s.verifyCustomerPayment(w, r, customerID, paymentID, proof)
+}
+
+func (s *Server) infinitePayWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var input struct {
+		Event          string `json:"event"`
+		OrderNSU       string `json:"order_nsu"`
+		TransactionNSU string `json:"transaction_nsu"`
+		Slug           string `json:"slug"`
+		InvoiceSlug    string `json:"invoice_slug"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	event := strings.ToLower(strings.TrimSpace(input.Event))
+	if event != "" && event != "paid" && event != "settled" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true})
+		return
+	}
+	if input.Slug == "" {
+		input.Slug = input.InvoiceSlug
+	}
+	if strings.TrimSpace(input.OrderNSU) == "" ||
+		strings.TrimSpace(input.TransactionNSU) == "" || strings.TrimSpace(input.Slug) == "" {
+		if event == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Webhook sem identificadores suficientes para verificar a cobrança"})
+		return
+	}
+	var customerID, providerName, providerReference string
+	err := s.db.QueryRow(`SELECT customer_id,provider,provider_reference FROM payments WHERE id=?`,
+		input.OrderNSU).Scan(&customerID, &providerName, &providerReference)
+	if err == sql.ErrNoRows {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível localizar a cobrança"})
+		return
+	}
+	if providerName != "infinitepay" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true})
+		return
+	}
+	if providerReference != input.OrderNSU {
+		s.audit("SYSTEM", "", "PAYMENT_WEBHOOK_REFERENCE_MISMATCH", "payment", input.OrderNSU,
+			r.RemoteAddr, map[string]any{"provider": "infinitepay"})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true})
+		return
+	}
+	s.verifyCustomerPayment(w, r, customerID, input.OrderNSU, payment.Proof{
+		TransactionNSU: input.TransactionNSU, Slug: input.Slug,
+	})
+}
+
+func (s *Server) verifyCustomerPayment(w http.ResponseWriter, r *http.Request, customerID, paymentID string, proof payment.Proof) {
+	unlock := s.paymentLocks.lock(paymentID)
+	defer unlock()
+
 	var providerName, providerReference, status, subscriptionID, planID, customerUsername string
+	var encryptedProviderConfig sql.NullString
 	var amount int64
-	err := s.db.QueryRow(`SELECT p.provider,p.provider_reference,p.status,p.subscription_id,p.plan_id,p.amount_cents,c.username
+	err := s.db.QueryRow(`SELECT p.provider,p.provider_reference,p.status,p.subscription_id,p.plan_id,p.amount_cents,c.username,p.provider_config
 		FROM payments p JOIN customers c ON c.id=p.customer_id WHERE p.id=? AND p.customer_id=?`,
-		paymentID, customerID).Scan(&providerName, &providerReference, &status, &subscriptionID, &planID, &amount, &customerUsername)
+		paymentID, customerID).Scan(&providerName, &providerReference, &status, &subscriptionID, &planID, &amount,
+		&customerUsername, &encryptedProviderConfig)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Pagamento não encontrado"})
 		return
@@ -1024,17 +1244,52 @@ func (s *Server) checkCustomerPayment(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "CONFIRMED"})
 		return
 	}
-	if providerName != s.payment.Name() || providerReference == "" {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "Provedor ou referência da cobrança não corresponde à configuração atual"})
+	var provider payment.Provider
+	if encryptedProviderConfig.Valid && encryptedProviderConfig.String != "" {
+		config, err := decodePaymentSnapshot(encryptedProviderConfig.String, providerName, paymentID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível ler a configuração segura desta cobrança"})
+			return
+		}
+		provider, err = payment.New(providerName, config)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "O adaptador desta cobrança não está disponível"})
+			return
+		}
+	} else {
+		_, configs, _, err := s.loadPaymentConfigurations()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível carregar as configurações dos provedores"})
+			return
+		}
+		if config := configs[providerName]; len(config) > 0 {
+			provider, err = payment.New(providerName, config)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "O adaptador desta cobrança não está disponível"})
+				return
+			}
+		} else {
+			provider = s.payment
+		}
+	}
+	if provider == nil || providerName != provider.Name() || providerReference == "" {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "O provedor desta cobrança não está configurado"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	verified, err := s.payment.Verify(ctx, providerReference)
+	verified, err := provider.Verify(ctx, providerReference, proof)
 	cancel()
 	if err != nil {
+		s.audit("SYSTEM", "", "PAYMENT_PROVIDER_VERIFICATION_FAILED", "payment_provider", providerName,
+			r.RemoteAddr, map[string]any{"paymentId": paymentID})
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Não foi possível consultar o pagamento diretamente no provedor"})
 		return
 	}
+	s.audit("SYSTEM", "", "PAYMENT_PROVIDER_VERIFIED", "payment_provider", providerName,
+		r.RemoteAddr, map[string]any{
+			"paymentId": paymentID, "status": verified.Status, "amountCents": verified.AmountCents,
+			"method": verified.Method,
+		})
 	if verified.Reference != providerReference || verified.ExternalRef != paymentID ||
 		verified.AmountCents != amount || verified.Currency != "BRL" {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "Os dados confirmados pelo provedor não correspondem à cobrança"})
@@ -1089,7 +1344,9 @@ func (s *Server) checkCustomerPayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expires := now.Add(time.Duration(duration) * 24 * time.Hour).Format(time.RFC3339)
-	if _, err := tx.Exec(`UPDATE payments SET status='CONFIRMED',confirmed_at=?,updated_at=? WHERE id=?`,
+	if _, err := tx.Exec(`UPDATE payments SET status='CONFIRMED',external_transaction_id=?,
+		method=CASE WHEN ?='' THEN method ELSE ? END,confirmed_at=?,updated_at=? WHERE id=?`,
+		verified.ExternalTransactionID, verified.Method, verified.Method,
 		now.Format(time.RFC3339), now.Format(time.RFC3339), paymentID); err != nil {
 		writeJSON(w, 500, map[string]any{"error": "Erro ao confirmar pagamento"})
 		return

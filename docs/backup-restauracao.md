@@ -12,6 +12,8 @@ sh backup/backup.sh
 
 No container, `ERNESTONET_DB` controla o banco e `BACKUP_DEST` controla o destino.
 
+As configurações de pagamento ficam criptografadas no SQLite. Preserve `PAYMENT_CONFIG_ENCRYPTION_KEY` separadamente em um gerenciador de segredos ou backup protegido; sem a mesma chave, os provedores e pagamentos pendentes não poderão ser descriptografados após a restauração. Não copie uma chave em texto puro para um pendrive sem proteção.
+
 ## Restauração
 
 Pare o backend, preserve o banco atual e restaure um arquivo validado:

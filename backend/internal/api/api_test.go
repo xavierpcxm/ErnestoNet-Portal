@@ -29,12 +29,14 @@ func testServer(t *testing.T) (*Server, *sql.DB) {
 	if _, err := db.Exec(string(migration)); err != nil {
 		t.Fatal(err)
 	}
-	migration, err = os.ReadFile("../../migrations/002_payment_qr.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(string(migration)); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"002_payment_qr.sql", "003_payment_provider_settings.sql", "004_payment_config_snapshot.sql", "005_payment_transaction_metadata.sql"} {
+		migration, err = os.ReadFile("../../migrations/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(string(migration)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("MASTER_USERNAME", "")
 	t.Setenv("MASTER_BOOTSTRAP_PASSWORD", "")
@@ -43,6 +45,7 @@ func testServer(t *testing.T) (*Server, *sql.DB) {
 	t.Setenv("ROUTEROS_PASSWORD", "")
 	t.Setenv("PAYMENT_PROVIDER", "")
 	t.Setenv("MERCADOPAGO_ACCESS_TOKEN", "")
+	t.Setenv("PAYMENT_CONFIG_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	s, err := New(db, "")
 	if err != nil {
 		t.Fatal(err)
@@ -101,19 +104,43 @@ func fakeRouterOS(t *testing.T) (*routeros.Client, *[]string) {
 }
 
 type fakePaymentProvider struct {
-	intent payment.Intent
+	intent        payment.Intent
+	name          string
+	verifyStatus  string
+	verifyCalls   int
+	verifiedProof payment.Proof
 }
 
-func (p *fakePaymentProvider) Name() string { return "test-provider" }
-func (p *fakePaymentProvider) CreatePIX(_ context.Context, intent payment.Intent) (payment.Charge, error) {
+func (p *fakePaymentProvider) Name() string {
+	if p.name != "" {
+		return p.name
+	}
+	return "test-provider"
+}
+func (p *fakePaymentProvider) CreateCharge(_ context.Context, intent payment.Intent) (payment.Charge, error) {
 	p.intent = intent
 	return payment.Charge{Reference: "external-payment-1", QRText: "pix-copy-paste", QRBase64: "cXItY29kZQ=="}, nil
 }
-func (p *fakePaymentProvider) Verify(_ context.Context, reference string) (payment.Verification, error) {
+func (p *fakePaymentProvider) Verify(_ context.Context, reference string, proof payment.Proof) (payment.Verification, error) {
+	p.verifyCalls++
+	p.verifiedProof = proof
+	method := ""
+	if p.Name() == "infinitepay" {
+		method = "pix"
+	}
+	status := p.verifyStatus
+	if status == "" {
+		status = "approved"
+	}
 	return payment.Verification{
-		Reference: reference, Status: "approved", AmountCents: p.intent.AmountCents,
-		ExternalRef: p.intent.ID, Currency: "BRL",
+		Reference: reference, Status: status, AmountCents: p.intent.AmountCents,
+		ExternalRef: p.intent.ID, ExternalTransactionID: proof.TransactionNSU,
+		Method: method, Currency: "BRL",
 	}, nil
+}
+func (p *fakePaymentProvider) CheckCredentials(context.Context) error { return nil }
+func (p *fakePaymentProvider) TestConnection(context.Context) payment.ConnectionTest {
+	return payment.ConnectionTest{Connected: true, NetworkChecked: true, Message: "connected"}
 }
 
 func TestRegisterAndCreateAndConfirmPaymentIdempotently(t *testing.T) {
@@ -168,6 +195,88 @@ func TestRegisterAndCreateAndConfirmPaymentIdempotently(t *testing.T) {
 	}
 }
 
+func TestInfinitePayWebhookVerifiesWithProviderBeforeActivatingCustomer(t *testing.T) {
+	s, db := testServer(t)
+	provider := &fakePaymentProvider{name: "infinitepay"}
+	s.payment = provider
+	s.router, _ = fakeRouterOS(t)
+	registration := request(t, s, http.MethodPost, "/api/auth/register",
+		`{"name":"Cliente Webhook","username":"cliente.webhook","password":"senha-cliente-webhook"}`)
+	if registration.Code != http.StatusCreated {
+		t.Fatalf("registration status=%d body=%s", registration.Code, registration.Body.String())
+	}
+	var customerID, subscriptionID string
+	if err := db.QueryRow(`SELECT c.id,s.id FROM customers c JOIN subscriptions s ON s.customer_id=c.id
+		WHERE c.username='cliente.webhook'`).Scan(&customerID, &subscriptionID); err != nil {
+		t.Fatal(err)
+	}
+	const paymentID = "pay-infinitepay-webhook"
+	provider.intent = payment.Intent{ID: paymentID, AmountCents: 2499}
+	if _, err := db.Exec(`INSERT INTO payments(id,customer_id,subscription_id,plan_id,provider,provider_reference,
+		amount_cents,status,method) VALUES(?,?,?,'ernestonet-30d','infinitepay',?,2499,'PENDING','hosted_checkout')`,
+		paymentID, customerID, subscriptionID, paymentID); err != nil {
+		t.Fatal(err)
+	}
+	webhook := request(t, s, http.MethodPost, "/api/webhooks/infinitepay",
+		`{"order_nsu":"pay-infinitepay-webhook","transaction_nsu":"tx-123","invoice_slug":"invoice-456","paid":true}`)
+	if webhook.Code != http.StatusOK || !strings.Contains(webhook.Body.String(), `"status":"CONFIRMED"`) {
+		t.Fatalf("webhook confirmation status=%d body=%s", webhook.Code, webhook.Body.String())
+	}
+	if provider.verifyCalls != 1 || provider.verifiedProof.TransactionNSU != "tx-123" ||
+		provider.verifiedProof.Slug != "invoice-456" {
+		t.Fatalf("webhook did not pass proof to provider verification: calls=%d proof=%+v",
+			provider.verifyCalls, provider.verifiedProof)
+	}
+	var paymentStatus, method, customerStatus string
+	if err := db.QueryRow(`SELECT status,method FROM payments WHERE id=?`, paymentID).
+		Scan(&paymentStatus, &method); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT status FROM customers WHERE id=?`, customerID).Scan(&customerStatus); err != nil {
+		t.Fatal(err)
+	}
+	if paymentStatus != "CONFIRMED" || method != "pix" || customerStatus != "ACTIVE" {
+		t.Fatalf("webhook did not persist verified activation: payment=%s method=%s customer=%s",
+			paymentStatus, method, customerStatus)
+	}
+}
+
+func TestInfinitePayWebhookDoesNotTrustPaidFlagInPayload(t *testing.T) {
+	s, db := testServer(t)
+	provider := &fakePaymentProvider{name: "infinitepay", verifyStatus: "pending"}
+	s.payment = provider
+	registration := request(t, s, http.MethodPost, "/api/auth/register",
+		`{"name":"Cliente Pendente","username":"cliente.pendente","password":"senha-cliente-pendente"}`)
+	if registration.Code != http.StatusCreated {
+		t.Fatalf("registration status=%d body=%s", registration.Code, registration.Body.String())
+	}
+	var customerID, subscriptionID string
+	if err := db.QueryRow(`SELECT c.id,s.id FROM customers c JOIN subscriptions s ON s.customer_id=c.id
+		WHERE c.username='cliente.pendente'`).Scan(&customerID, &subscriptionID); err != nil {
+		t.Fatal(err)
+	}
+	const paymentID = "pay-infinitepay-pending-webhook"
+	provider.intent = payment.Intent{ID: paymentID, AmountCents: 2499}
+	if _, err := db.Exec(`INSERT INTO payments(id,customer_id,subscription_id,plan_id,provider,provider_reference,
+		amount_cents,status,method) VALUES(?,?,?,'ernestonet-30d','infinitepay',?,2499,'PENDING','hosted_checkout')`,
+		paymentID, customerID, subscriptionID, paymentID); err != nil {
+		t.Fatal(err)
+	}
+	webhook := request(t, s, http.MethodPost, "/api/webhooks/infinitepay",
+		`{"order_nsu":"pay-infinitepay-pending-webhook","transaction_nsu":"tx-pending","invoice_slug":"invoice-pending","paid":true}`)
+	if webhook.Code != http.StatusOK || !strings.Contains(webhook.Body.String(), `"status":"PENDING"`) {
+		t.Fatalf("unverified webhook status=%d body=%s", webhook.Code, webhook.Body.String())
+	}
+	var status string
+	if err := db.QueryRow(`SELECT status FROM payments WHERE id=?`, paymentID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "PENDING" || provider.verifyCalls != 1 {
+		t.Fatalf("webhook trusted its payload instead of provider verification: payment=%s verifyCalls=%d",
+			status, provider.verifyCalls)
+	}
+}
+
 func TestCustomerSessionOnlyReturnsOwnProfileAndCannotOpenAdminDashboard(t *testing.T) {
 	s, _ := testServer(t)
 	first := request(t, s, http.MethodPost, "/api/auth/register", `{"name":"Cliente Um","username":"cliente.um","password":"senha-cliente-um"}`)
@@ -206,17 +315,20 @@ func TestAdministratorLoginHasSeparateCredentialsAndSession(t *testing.T) {
 	if _, err := db.Exec(string(migration)); err != nil {
 		t.Fatal(err)
 	}
-	migration, err = os.ReadFile("../../migrations/002_payment_qr.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(string(migration)); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"002_payment_qr.sql", "003_payment_provider_settings.sql", "004_payment_config_snapshot.sql", "005_payment_transaction_metadata.sql"} {
+		migration, err = os.ReadFile("../../migrations/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(string(migration)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("MASTER_USERNAME", "test-admin")
 	t.Setenv("MASTER_BOOTSTRAP_PASSWORD", "test-only-admin-password")
 	t.Setenv("PAYMENT_PROVIDER", "")
 	t.Setenv("MERCADOPAGO_ACCESS_TOKEN", "")
+	t.Setenv("PAYMENT_CONFIG_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	s, err := New(db, "")
 	if err != nil {
 		t.Fatal(err)
@@ -258,8 +370,101 @@ func TestAdministratorLoginHasSeparateCredentialsAndSession(t *testing.T) {
 		t.Fatalf("admin records contain sample data: %s", records.Body.String())
 	}
 	integrations := requestWithCookie(t, s, http.MethodGet, "/api/admin/integrations", "", cookies[0], "")
-	if integrations.Code != http.StatusOK || !strings.Contains(integrations.Body.String(), `"payments":{"availableProviders":{"infinitepay":false,"mercadopago":true},"configuration":{"mercadoPagoToken":false},"configured":false,"implemented":true`) {
+	if integrations.Code != http.StatusOK || !strings.Contains(integrations.Body.String(), `"payments":{"availableProviders":{"infinitepay":true,"mercadopago":true}`) {
 		t.Fatalf("integration readiness status=%d body=%s", integrations.Code, integrations.Body.String())
+	}
+	t.Setenv("PAYMENT_CONFIG_ENCRYPTION_KEY", "")
+	settings := requestWithCookie(t, s, http.MethodPut, "/api/admin/payment-settings",
+		`{"provider":"infinitepay","credentials":{"handle":"merchant-handle-private","publicURL":"https://portal.example"}}`, cookies[0], "")
+	if settings.Code != http.StatusServiceUnavailable {
+		t.Fatalf("payment credentials were accepted without an encryption key: status=%d body=%s", settings.Code, settings.Body.String())
+	}
+	t.Setenv("PAYMENT_CONFIG_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	settings = requestWithCookie(t, s, http.MethodPut, "/api/admin/payment-settings",
+		`{"provider":"infinitepay","credentials":{"handle":"merchant-handle-private","publicURL":"https://portal.example","apiKey":"inchk_unit-test-secret"},"methods":[]}`, cookies[0], "")
+	if settings.Code != http.StatusOK || !strings.Contains(settings.Body.String(), `"configured":true`) {
+		t.Fatalf("payment settings update status=%d body=%s", settings.Code, settings.Body.String())
+	}
+	var encryptedConfig string
+	if err := db.QueryRow(`SELECT encrypted_configs FROM payment_settings WHERE id=1`).Scan(&encryptedConfig); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(encryptedConfig, "merchant-handle-private") || strings.Contains(encryptedConfig, "inchk_unit-test-secret") {
+		t.Fatalf("payment credentials were stored as plaintext: %s", encryptedConfig)
+	}
+	settings = requestWithCookie(t, s, http.MethodGet, "/api/admin/payment-settings", "", cookies[0], "")
+	if settings.Code != http.StatusOK || !strings.Contains(settings.Body.String(), `"activeProvider":""`) ||
+		!strings.Contains(settings.Body.String(), `"handle":"merchant-handle-private"`) ||
+		!strings.Contains(settings.Body.String(), `"id":"pix","name":"PIX","selectable":true,"defaultEnabled":true,"enabled":true`) ||
+		strings.Contains(settings.Body.String(), "inchk_unit-test-secret") {
+		t.Fatalf("payment settings retrieval status=%d body=%s", settings.Code, settings.Body.String())
+	}
+	settings = requestWithCookie(t, s, http.MethodPut, "/api/admin/payment-settings",
+		`{"provider":"infinitepay","credentials":{},"methods":[]}`, cookies[0], "")
+	if settings.Code != http.StatusOK {
+		t.Fatalf("disabling InfinitePay PIX status=%d body=%s", settings.Code, settings.Body.String())
+	}
+	settings = requestWithCookie(t, s, http.MethodGet, "/api/admin/payment-settings", "", cookies[0], "")
+	if settings.Code != http.StatusOK ||
+		!strings.Contains(settings.Body.String(), `"id":"credit_card","name":"Cartão de crédito (sempre habilitado)","selectable":false,"defaultEnabled":true,"enabled":true`) ||
+		!strings.Contains(settings.Body.String(), `"id":"pix","name":"PIX","selectable":true,"defaultEnabled":true,"enabled":false`) {
+		t.Fatalf("InfinitePay payment method settings not respected: status=%d body=%s", settings.Code, settings.Body.String())
+	}
+	connectionTest := requestWithCookie(t, s, http.MethodPost, "/api/admin/payment-settings/test",
+		`{"provider":"infinitepay","credentials":{"handle":"merchant-handle-private","publicURL":"https://portal.example"}}`, cookies[0], "")
+	if connectionTest.Code != http.StatusOK || !strings.Contains(connectionTest.Body.String(), `"networkChecked":false`) {
+		t.Fatalf("InfinitePay connection test status=%d body=%s", connectionTest.Code, connectionTest.Body.String())
+	}
+	activate := requestWithCookie(t, s, http.MethodPost, "/api/admin/payment-settings/activate",
+		`{"provider":"infinitepay"}`, cookies[0], "")
+	if activate.Code != http.StatusOK || !strings.Contains(activate.Body.String(), `"activeProvider":"infinitepay"`) {
+		t.Fatalf("payment provider activation status=%d body=%s", activate.Code, activate.Body.String())
+	}
+	settings = requestWithCookie(t, s, http.MethodGet, "/api/admin/payment-settings", "", cookies[0], "")
+	if settings.Code != http.StatusOK || !strings.Contains(settings.Body.String(), `"activeProvider":"infinitepay"`) {
+		t.Fatalf("active provider not returned: status=%d body=%s", settings.Code, settings.Body.String())
+	}
+	if !strings.Contains(settings.Body.String(), `"id":"efi"`) ||
+		!strings.Contains(settings.Body.String(), `"implemented":false`) {
+		t.Fatalf("unimplemented providers were not clearly marked: %s", settings.Body.String())
+	}
+	if provider, _, configured, err := s.configuredPaymentProvider(); err != nil || !configured || provider.Name() != "infinitepay" {
+		t.Fatalf("active provider not loaded: provider=%v configured=%v err=%v", provider, configured, err)
+	}
+	options := request(t, s, http.MethodGet, "/api/payments/options", "")
+	if options.Code != http.StatusOK || !strings.Contains(options.Body.String(), `"id":"hosted_checkout"`) {
+		t.Fatalf("active payment methods status=%d body=%s", options.Code, options.Body.String())
+	}
+	offlineCustomer := request(t, s, http.MethodPost, "/api/auth/register",
+		`{"name":"Cliente Pendente","username":"cliente.pendente.offline","password":"senha-cliente-pendente"}`)
+	if offlineCustomer.Code != http.StatusCreated {
+		t.Fatalf("offline customer registration status=%d body=%s", offlineCustomer.Code, offlineCustomer.Body.String())
+	}
+	var offlineCustomerID string
+	if err := db.QueryRow(`SELECT id FROM customers WHERE username='cliente.pendente.offline'`).Scan(&offlineCustomerID); err != nil {
+		t.Fatal(err)
+	}
+	offlineDelete := requestWithCookie(t, s, http.MethodDelete, "/api/admin/customers/"+offlineCustomerID, "", cookies[0], "")
+	if offlineDelete.Code != http.StatusNoContent {
+		t.Fatalf("pending customer deletion without RouterOS status=%d body=%s", offlineDelete.Code, offlineDelete.Body.String())
+	}
+	activeOfflineCustomer := request(t, s, http.MethodPost, "/api/auth/register",
+		`{"name":"Cliente Ativo Offline","username":"cliente.ativo.offline","password":"senha-cliente-ativo"}`)
+	if activeOfflineCustomer.Code != http.StatusCreated {
+		t.Fatalf("active offline customer registration status=%d body=%s", activeOfflineCustomer.Code, activeOfflineCustomer.Body.String())
+	}
+	var activeOfflineCustomerID string
+	if err := db.QueryRow(`SELECT id FROM customers WHERE username='cliente.ativo.offline'`).Scan(&activeOfflineCustomerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE customers SET status='ACTIVE' WHERE id=?`, activeOfflineCustomerID); err != nil {
+		t.Fatal(err)
+	}
+	activeOfflineDelete := requestWithCookie(t, s, http.MethodDelete, "/api/admin/customers/"+activeOfflineCustomerID, "", cookies[0], "")
+	if activeOfflineDelete.Code != http.StatusServiceUnavailable ||
+		!strings.Contains(activeOfflineDelete.Body.String(), "só é seguro remover clientes pendentes") {
+		t.Fatalf("active customer was deleted without RouterOS: status=%d body=%s",
+			activeOfflineDelete.Code, activeOfflineDelete.Body.String())
 	}
 	customer := request(t, s, http.MethodPost, "/api/auth/register", `{"name":"Cliente Teste","username":"cliente.teste","password":"senha-cliente-teste"}`)
 	if customer.Code != http.StatusCreated {
@@ -299,6 +504,15 @@ func TestAdministratorLoginHasSeparateCredentialsAndSession(t *testing.T) {
 	}
 	if customerCount != 0 || deviceCount != 0 {
 		t.Fatalf("customer deletion did not remove related data: customers=%d devices=%d", customerCount, deviceCount)
+	}
+	deactivate := requestWithCookie(t, s, http.MethodPost, "/api/admin/payment-settings/activate",
+		`{"provider":""}`, cookies[0], "")
+	if deactivate.Code != http.StatusOK || !strings.Contains(deactivate.Body.String(), `"activeProvider":""`) {
+		t.Fatalf("provider deactivation status=%d body=%s", deactivate.Code, deactivate.Body.String())
+	}
+	options = request(t, s, http.MethodGet, "/api/payments/options", "")
+	if options.Code != http.StatusOK || !strings.Contains(options.Body.String(), `"methods":[]`) {
+		t.Fatalf("disabled provider still offered payment methods: status=%d body=%s", options.Code, options.Body.String())
 	}
 	customerLogin := request(t, s, http.MethodPost, "/api/customer/login", `{"username":"test-admin","password":"test-only-admin-password"}`)
 	if customerLogin.Code != http.StatusUnauthorized {

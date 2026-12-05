@@ -1,0 +1,32 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "ErnestoNet Backend (dev)",
+			"type": "shell",
+			"command": "bash",
+			"args": [
+				"-lc",
+				"set -a; . /tmp/ernestonet-local.env; exec env ERNESTONET_DB=/tmp/ernestonet-running.db LISTEN_ADDR=0.0.0.0:8081 go run ./backend"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		},
+		{
+			"label": "ErnestoNet Frontend (dev)",
+			"type": "shell",
+			"command": "env",
+			"args": [
+				"ERNESTONET_API_URL=http://127.0.0.1:8081",
+				"PORT=5000",
+				"pnpm",
+				"--filter",
+				"@workspace/ernestonet",
+				"run",
+				"dev"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		}
+	]
+}

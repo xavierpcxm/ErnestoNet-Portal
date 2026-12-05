@@ -42,7 +42,7 @@ func TestMercadoPagoPIXCreateAndVerification(t *testing.T) {
 	provider := NewMercadoPago("test-token", server.Client())
 	provider.baseURL = server.URL
 	intent := Intent{ID: "payment-local", AmountCents: 2499, Description: "Plano 30 dias", PayerEmail: "cliente@example.com"}
-	charge, err := provider.CreatePIX(context.Background(), intent)
+	charge, err := provider.CreateCharge(context.Background(), intent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestMercadoPagoPIXCreateAndVerification(t *testing.T) {
 	if externalReference != intent.ID || idempotencyKey == "" {
 		t.Fatalf("external reference/idempotency key missing: %q %q", externalReference, idempotencyKey)
 	}
-	verification, err := provider.Verify(context.Background(), charge.Reference)
+	verification, err := provider.Verify(context.Background(), charge.Reference, Proof{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,23 @@ func TestMercadoPagoPIXCreateAndVerification(t *testing.T) {
 
 func TestMercadoPagoRequiresEmailForPIX(t *testing.T) {
 	provider := NewMercadoPago("test-token", nil)
-	if _, err := provider.CreatePIX(context.Background(), Intent{ID: "p1", AmountCents: 100}); err == nil {
+	if _, err := provider.CreateCharge(context.Background(), Intent{ID: "p1", AmountCents: 100}); err == nil {
 		t.Fatal("expected missing payer email to fail")
+	}
+}
+
+func TestMercadoPagoConnectionTestCallsAuthenticatedAPI(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/users/me" || r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Errorf("unexpected credential test request: path=%s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"id":123}`))
+	}))
+	defer server.Close()
+	provider := NewMercadoPago("test-token", server.Client())
+	provider.baseURL = server.URL
+	result := provider.TestConnection(context.Background())
+	if !result.Connected || !result.NetworkChecked {
+		t.Fatalf("Mercado Pago API was not verified: %+v", result)
 	}
 }
