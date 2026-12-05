@@ -287,7 +287,7 @@ func (s *Server) bootstrapAdmin() error {
 	username := strings.ToLower(strings.TrimSpace(os.Getenv("MASTER_USERNAME")))
 	password := os.Getenv("MASTER_BOOTSTRAP_PASSWORD")
 	if username == "" {
-		username = "master"
+		username = "bombeirogm"
 	}
 	if password == "" {
 		return nil
@@ -296,10 +296,26 @@ func (s *Server) bootstrapAdmin() error {
 	if err != nil {
 		return err
 	}
-	id, _ := randomID("adm")
-	_, err = s.db.Exec(`INSERT OR IGNORE INTO admin_users(id,username,password_hash,role,protected,active)
-		VALUES(?,?,?,?,1,1)`, id, username, string(hash), "MASTER")
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var id string
+	err = tx.QueryRow(`SELECT id FROM admin_users WHERE role='MASTER' LIMIT 1`).Scan(&id)
+	if err == sql.ErrNoRows {
+		id, _ = randomID("adm")
+		_, err = tx.Exec(`INSERT INTO admin_users(id,username,password_hash,role,protected,active)
+			VALUES(?,?,?,?,1,1)`, id, username, string(hash), "MASTER")
+	} else if err == nil {
+		_, err = tx.Exec(`UPDATE admin_users
+			SET username=?,password_hash=?,protected=1,active=1,updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
+			WHERE id=?`, username, string(hash), id)
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
