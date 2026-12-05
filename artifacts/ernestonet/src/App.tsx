@@ -9,7 +9,7 @@ import { Activity, ArrowRight, CircleHelp, Clock3, CreditCard, Gauge, Laptop, Li
 import ernestonetMark from '../mikrotik/hotspot/assets/ernestonet-mark.svg';
 
 const queryClient = new QueryClient();
-const adminSections = ['Visão geral', 'Clientes', 'Planos', 'Pagamentos', 'Assinaturas', 'Dispositivos', 'Usuários online', 'MikroTik', 'Logs'];
+const adminSections = ['Visão geral', 'Clientes', 'Planos', 'Pagamentos', 'Assinaturas', 'Dispositivos', 'Usuários online', 'MikroTik', 'Logs', 'Configurações'];
 
 function Brand() {
   return <Link href="/" className="brand" data-testid="link-brand"><span className="brand-mark"><img src={ernestonetMark} alt="" /></span><span>ernesto<span style={{color:'hsl(var(--primary))'}}>net</span></span></Link>;
@@ -70,7 +70,7 @@ function AppPage() {
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify(mode === 'cadastro'
-          ? { name: String(form.get('name') ?? ''), username, password, planId: plans[0]?.id }
+          ? { name: String(form.get('name') ?? ''), email: String(form.get('email') ?? ''), username, password, planId: plans[0]?.id }
           : { username, password }),
       });
       const data = await response.json();
@@ -109,10 +109,10 @@ function AppPage() {
         <p className="lede" style={{fontSize:13}}>Escolha um período que combina com sua rotina. A validade começa conforme a configuração do operador no HotSpot.</p>
         <article className="plan-card" style={{marginTop:22}} data-testid="card-plano-30-dias">
           <div className="eyebrow">Plano disponível</div>
-          <h2 style={{marginTop:12,marginBottom:0}}>ErnestoNet — 30 dias</h2>
-          <div className="plan-price" style={{fontSize:25}}>Preço configurável<small> no arquivo de configuração</small></div>
-          <div className="plan-attrs"><span><Clock3 size={15}/> 30 dias</span><span><Monitor size={15}/> Até 3 sessões simultâneas</span></div>
-          <p style={{fontSize:10,color:'hsl(var(--muted-foreground))',margin:'18px 0 0',position:'relative',zIndex:1}}>O preço deste modelo não é carregado pelo portal HotSpot e precisa de uma integração própria.</p>
+          <h2 style={{marginTop:12,marginBottom:0}}>{plans[0]?.name ?? 'ErnestoNet — 30 dias'}</h2>
+          <div className="plan-price" style={{fontSize:25}}>{plans[0] ? `R$ ${(plans[0].priceCents/100).toFixed(2).replace('.',',')}` : 'Preço indisponível'}</div>
+          <div className="plan-attrs"><span><Clock3 size={15}/> {plans[0]?.durationDays ?? 30} dias</span><span><Monitor size={15}/> Até {plans[0]?.maxDevices ?? 3} dispositivos</span></div>
+          <p style={{fontSize:10,color:'hsl(var(--muted-foreground))',margin:'18px 0 0',position:'relative',zIndex:1}}>Preço e condições vigentes do plano.</p>
         </article>
       </div>
       <section className="panel form-panel">
@@ -123,7 +123,7 @@ function AppPage() {
           <button className={`tab ${mode === 'cadastro' ? 'active' : ''}`} onClick={() => {setMode('cadastro');setMessage('');}} data-testid="tab-cadastro">Criar acesso</button>
         </div>
         <form onSubmit={submit}>
-          {mode === 'cadastro' && <label className="field">Seu nome<input name="name" required placeholder="Como podemos chamar você?" autoComplete="name" data-testid="input-nome"/></label>}
+          {mode === 'cadastro' && <><label className="field">Seu nome<input name="name" required placeholder="Como podemos chamar você?" autoComplete="name" data-testid="input-nome"/></label><label className="field">E-mail<input name="email" type="email" required placeholder="voce@exemplo.com" autoComplete="email" data-testid="input-email"/></label></>}
           <label className="field">Usuário ou telefone<input name="username" required placeholder="Ex.: (11) 99999-0000" autoComplete="username" data-testid="input-usuario"/></label>
           <label className="field">Senha<input name="password" required type="password" placeholder="Sua senha do HotSpot" autoComplete={mode === 'entrar'?'current-password':'new-password'} data-testid="input-senha"/></label>
           <button type="submit" className="btn" style={{width:'100%',marginTop:4}} disabled={busy} data-testid="button-enviar-acesso">{busy?'Verificando…':mode === 'entrar'?'Entrar na internet':'Solicitar acesso'} <ArrowRight size={15}/></button>
@@ -138,14 +138,18 @@ function AppPage() {
 function ClientPage() {
   type Profile = {
     customer: {id:string;name:string;username:string;status:string;startsAt:string|null;expiresAt:string|null};
-    subscription: {plan:string;durationDays:number;maxDevices:number;status:string;expiresAt:string|null};
+    subscription: {planId:string;plan:string;durationDays:number;maxDevices:number;status:string;expiresAt:string|null};
     payments: Array<{id:string;amountCents:number;status:string;createdAt:string;confirmedAt:string|null}>;
     devices: Array<{id:string;name:string|null;macAddress:string|null;active:boolean;registeredAt:string;lastSeenAt:string|null}>;
   };
+  type PixPayment = {id:string;amountCents:number;provider:string;pixCopyPaste:string;qrCodeBase64:string};
   const [, navigate] = useLocation();
   const [profile, setProfile] = useState<Profile|null>(null);
   const [loading, setLoading] = useState(true);
   const [loginError, setLoginError] = useState('');
+  const [payment, setPayment] = useState<PixPayment|null>(null);
+  const [paymentError, setPaymentError] = useState('');
+  const [paymentBusy, setPaymentBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   async function loadProfile() {
     const response = await fetch('/api/customer/me', {credentials:'include'});
@@ -189,6 +193,47 @@ function ClientPage() {
     setProfile(null);
     navigate('/');
   }
+  async function createPixPayment() {
+    setPaymentBusy(true);
+    setPaymentError('');
+    try {
+      const response = await fetch('/api/payments/create', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        credentials:'include',
+        body:JSON.stringify({planId:profile?.subscription.planId || 'ernestonet-30d'}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Não foi possível gerar o PIX.');
+      setPayment(data.payment as PixPayment);
+    } catch (error) {
+      setPaymentError(error instanceof Error ? error.message : 'Falha ao criar cobrança.');
+    } finally {
+      setPaymentBusy(false);
+    }
+  }
+  async function checkPixPayment() {
+    if (!payment) return;
+    setPaymentBusy(true);
+    setPaymentError('');
+    try {
+      const response = await fetch(`/api/customer/payments/${encodeURIComponent(payment.id)}/check`, {
+        method:'POST', credentials:'include',
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Não foi possível confirmar o pagamento.');
+      if (data.status === 'CONFIRMED') {
+        setPayment(null);
+        await loadProfile();
+      } else {
+        setPaymentError(`Pagamento ainda não confirmado pelo provedor (status: ${data.status}).`);
+      }
+    } catch (error) {
+      setPaymentError(error instanceof Error ? error.message : 'Falha ao consultar pagamento.');
+    } finally {
+      setPaymentBusy(false);
+    }
+  }
   if (loading) {
     return <Shell><main className="page"><section className="panel">Carregando sua conta…</section></main></Shell>;
   }
@@ -217,6 +262,14 @@ function ClientPage() {
       <section className="panel" data-testid="card-pagamento">
         <div className="eyebrow">Seus pagamentos</div><h2 style={{marginTop:12}}>Histórico</h2>
         {payments.length ? <div className="data-list">{payments.map(payment=><div className="data-row" key={payment.id}><span>{date(payment.createdAt)} · {payment.status}</span><strong>R$ {(payment.amountCents/100).toFixed(2).replace('.',',')}</strong></div>)}</div> : <p>Nenhum pagamento registrado.</p>}
+        <button className="btn" type="button" disabled={paymentBusy} onClick={createPixPayment}>{paymentBusy?'Aguarde…':'Pagar por PIX'}</button>
+        {payment && <div className="payment-qr" style={{marginTop:16}}>
+          <p>PIX gerado por {payment.provider}. O acesso será liberado após confirmação do provedor.</p>
+          {payment.qrCodeBase64 && <img alt="QR Code PIX" src={`data:image/png;base64,${payment.qrCodeBase64}`} style={{width:220,height:220,objectFit:'contain',background:'#fff',padding:8,borderRadius:8}}/>}
+          <label className="field">PIX copia e cola<textarea readOnly value={payment.pixCopyPaste}/></label>
+          <button className="btn btn-outline btn-small" type="button" disabled={paymentBusy} onClick={checkPixPayment}>Já paguei — conferir pagamento</button>
+        </div>}
+        {paymentError && <div className="form-message" role="alert">{paymentError}</div>}
       </section>
       <section className="panel" data-testid="card-dispositivos">
         <div className="eyebrow">Seus dispositivos</div><h2 style={{marginTop:11}}>Aparelhos vinculados</h2>
@@ -231,33 +284,47 @@ function ClientPage() {
   </main></Shell>;
 }
 
-const customers = [
-  {name:'Marina Oliveira',user:'marina.demo',plan:'30 dias',status:'Ativo',last:'Hoje, 09:42'},
-  {name:'João Pedro Santos',user:'joao.demo',plan:'30 dias',status:'Ativo',last:'Hoje, 08:17'},
-  {name:'Lúcia Ferreira',user:'lucia.demo',plan:'30 dias',status:'Aguardando',last:'Ontem, 20:31'},
-  {name:'Rafael Costa',user:'rafael.demo',plan:'30 dias',status:'Expirado',last:'18 mai, 18:04'},
-];
+type AdminRecord = Record<string, unknown>;
+type AdminRecords = {
+  customers: AdminRecord[];
+  plans: AdminRecord[];
+  payments: AdminRecord[];
+  subscriptions: AdminRecord[];
+  devices: AdminRecord[];
+  logs: AdminRecord[];
+};
+type IntegrationState = Record<string, {
+  implemented: boolean;
+  configured?: boolean;
+  credentialsPresent?: boolean;
+  automatic?: boolean;
+  status: string;
+  detail?: string;
+  configuration?: Record<string, boolean>;
+  availableProviders?: Record<string,boolean>;
+}>;
 
 function AdminPage() {
   const [, navigate] = useLocation();
   const [section,setSection] = useState('Visão geral');
-  const [filter,setFilter] = useState('Todos');
-  const [query,setQuery] = useState('');
-  const [notice,setNotice] = useState('');
   const [authLoading,setAuthLoading] = useState(true);
   const [authUser,setAuthUser] = useState<{username:string;role:string}|null>(null);
   const [loginError,setLoginError] = useState('');
+  const [dataError,setDataError] = useState('');
+  const [reloadKey,setReloadKey] = useState(0);
+  const [records,setRecords] = useState<AdminRecords|null>(null);
+  const [integrations,setIntegrations] = useState<IntegrationState|null>(null);
   const [dashboard,setDashboard] = useState<{
     totals: {
       customers:number;
       activeCustomers:number;
       expiredCustomers:number;
       blockedCustomers:number;
-      activeSessions:number;
       payments:number;
       confirmedPayments:number;
       pendingPayments:number;
-      routers:number;
+      subscriptions:number;
+      devices:number;
     };
   } | null>(null);
   useEffect(() => {
@@ -274,13 +341,29 @@ function AdminPage() {
   useEffect(() => {
     if (!authUser) {
       setDashboard(null);
+      setRecords(null);
+      setIntegrations(null);
       return;
     }
-    fetch('/api/admin/dashboard', { credentials:'include' })
-      .then(async (response) => response.ok ? response.json() : null)
-      .then((data) => setDashboard(data))
-      .catch(() => setDashboard(null));
-  }, [authUser]);
+    setDataError('');
+    Promise.all([
+      fetch('/api/admin/dashboard', {credentials:'include'}),
+      fetch('/api/admin/records', {credentials:'include'}),
+      fetch('/api/admin/integrations', {credentials:'include'}),
+    ]).then(async ([dashboardResponse, recordsResponse, integrationsResponse]) => {
+      if (!dashboardResponse.ok || !recordsResponse.ok || !integrationsResponse.ok) {
+        throw new Error('Não foi possível carregar dados reais do sistema.');
+      }
+      const [dashboardData, recordsData, integrationData] = await Promise.all([
+        dashboardResponse.json(), recordsResponse.json(), integrationsResponse.json(),
+      ]);
+      setDashboard(dashboardData);
+      setRecords(recordsData);
+      setIntegrations(integrationData);
+    }).catch((error) => {
+      setDataError(error instanceof Error ? error.message : 'Falha ao carregar o painel.');
+    });
+  }, [authUser,reloadKey]);
   async function loginAdmin(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setLoginError('');
@@ -321,7 +404,6 @@ function AdminPage() {
       {loginError && <div className="form-message" role="alert">{loginError}</div>}
     </section></main></Shell>;
   }
-  const filtered = customers.filter(c => (filter === 'Todos' || c.status === filter) && `${c.name} ${c.user}`.toLowerCase().includes(query.toLowerCase()));
   const navIcon = (name:string) => {
     if (name === 'Clientes') return <Users size={15}/>;
     if (name === 'Planos') return <CreditCard size={15}/>;
@@ -338,22 +420,24 @@ function AdminPage() {
     <div className="admin-layout">
       <aside className="admin-sidebar" aria-label="Seções do painel"><div className="side-title">Painel de controle</div>{adminSections.map((name)=><button key={name} className={`side-item ${section===name?'active':''}`} onClick={()=>setSection(name)} data-testid={`tab-admin-${name.toLowerCase().replaceAll(' ','-')}`}>{navIcon(name)}{name}</button>)}</aside>
       <div className="admin-content">
-        <div className="metric-grid">
+        {dataError && <div className="form-message" role="alert">{dataError}</div>}
+        {!dataError && !dashboard && <section className="panel">Carregando dados do sistema…</section>}
+        {dashboard && <div className="metric-grid">
           <Metric label="CLIENTES" value={String(dashboard?.totals.customers ?? 0)} foot="total cadastrado" icon={<Users size={14}/>}/>
-          <Metric label="ATIVOS AGORA" value={String(dashboard?.totals.activeCustomers ?? 0)} foot={`${dashboard?.totals.blockedCustomers ?? 0} bloqueados · ${dashboard?.totals.expiredCustomers ?? 0} vencidos`} icon={<Wifi size={14}/>}/>
+          <Metric label="CLIENTES ATIVOS" value={String(dashboard?.totals.activeCustomers ?? 0)} foot={`${dashboard?.totals.blockedCustomers ?? 0} bloqueados · ${dashboard?.totals.expiredCustomers ?? 0} vencidos`} icon={<Wifi size={14}/>}/>
           <Metric label="PAGAMENTOS" value={String(dashboard?.totals.pendingPayments ?? 0)} foot="pendentes · dados do banco" icon={<CreditCard size={14}/>}/>
-          <Metric label="ROTEADORES" value={`${dashboard?.totals.routers ?? 0}`} foot="roteadores cadastrados" icon={<RouterIcon size={14}/>}/>
-        </div>
-        {section === 'Visão geral' && <Overview onSelect={setSection}/>}
-        {section === 'Clientes' && <section className="panel"><div className="section-head" style={{marginBottom:10}}><div><div className="eyebrow">Base de demonstração</div><h2 style={{marginTop:8}}>Clientes</h2></div><span className="demo-tag">4 exemplos</span></div><CustomerTools query={query} setQuery={setQuery} filter={filter} setFilter={setFilter}/><CustomerTable rows={filtered}/></section>}
-        {section === 'Planos' && <section className="panel"><div className="eyebrow">Oferta ilustrativa</div><h2 style={{marginTop:9}}>Planos</h2><div className="data-list"><div className="data-row"><span>Nome</span><strong>ErnestoNet — 30 dias</strong></div><div className="data-row"><span>Validade comercial</span><strong>30 dias corridos (não automatizados)</strong></div><div className="data-row"><span>Limite do perfil HotSpot</span><strong>3 sessões simultâneas</strong></div><div className="data-row"><span>Preço</span><strong>Configurável no arquivo-modelo</strong></div></div><p className="form-message">A edição de planos não está conectada ao RouterOS ou a uma base real.</p></section>}
-        {section === 'Pagamentos' && <section className="panel"><div className="eyebrow">Conciliação demonstrativa</div><h2 style={{marginTop:9}}>Pagamentos</h2><p style={{fontSize:11,color:'hsl(var(--muted-foreground))'}}>Nenhuma cobrança ou confirmação real é processada nesta tela.</p><div className="table-wrap"><table><thead><tr><th>Cliente</th><th>Período</th><th>Valor demo</th><th>Estado ilustrativo</th></tr></thead><tbody><tr><td>Marina Oliveira</td><td>30 dias</td><td>Configurável</td><td><span className="status pending">Aguardando</span></td></tr><tr><td>João Pedro Santos</td><td>30 dias</td><td>Configurável</td><td><span className="status">Exemplo pago</span></td></tr><tr><td>Lúcia Ferreira</td><td>30 dias</td><td>Configurável</td><td><span className="status pending">Aguardando</span></td></tr></tbody></table></div><div className="warning-panel" style={{marginTop:18}}>Não cole chaves, tokens ou segredos PIX nesta interface. Integração de pagamento exige backend e mapeamento do provedor.</div></section>}
-        {section === 'Assinaturas' && <section className="panel"><div className="eyebrow">Vínculos ilustrativos</div><h2 style={{marginTop:9}}>Assinaturas</h2><CustomerTable rows={customers}/></section>}
-        {section === 'Dispositivos' && <section className="panel"><div className="eyebrow">Limite por plano</div><h2 style={{marginTop:9}}>Dispositivos</h2><p className="lede" style={{fontSize:12}}>Slots abaixo são exemplos visuais. A lista real depende da associação de sessões HotSpot no RouterOS.</p><div className="slot-list"><div className="slot"><div className="slot-label"><span className="slot-icon"><Smartphone size={15}/></span>Marina · celular demo</div><span className="status">Exemplo online</span></div><div className="slot"><div className="slot-label"><span className="slot-icon"><Laptop size={15}/></span>Marina · notebook demo</div><span className="status">Exemplo online</span></div><div className="slot"><div className="slot-label"><span className="slot-icon"><Smartphone size={15}/></span>João · celular demo</div><span className="status pending">Slot 1 de 2</span></div></div></section>}
-        {section === 'Usuários online' && <section className="panel"><div className="eyebrow">Sessões HotSpot</div><h2 style={{marginTop:9}}>Usuários online</h2><div className="warning-panel">Sem consulta ao MikroTik. A lista abaixo não representa sessões ativas de verdade.</div><div className="table-wrap"><table><thead><tr><th>Usuário demo</th><th>Endereço exemplo</th><th>Tempo fictício</th><th>Estado</th></tr></thead><tbody><tr><td>marina.demo</td><td>192.168.88.24</td><td>01:24:18</td><td><span className="status pending">Apenas exemplo</span></td></tr><tr><td>joao.demo</td><td>192.168.88.31</td><td>00:37:06</td><td><span className="status pending">Apenas exemplo</span></td></tr></tbody></table></div></section>}
-        {section === 'MikroTik' && <section className="panel"><div className="eyebrow">Conectividade</div><h2 style={{marginTop:9}}>MikroTik status</h2><div className="router-card"><div className="router-glyph"><RouterIcon size={21}/></div><div className="router-meta"><strong>RouterOS · não conectado</strong><span>Sem host, credencial ou chamada de rede configurada.</span></div><span className="status pending">Desconectado</span></div><div className="data-list" style={{marginTop:14}}><div className="data-row"><span>Modo atual</span><strong>Prévia local</strong></div><div className="data-row"><span>RouterOS API</span><strong>Não configurada</strong></div><div className="data-row"><span>HotSpot / RADIUS</span><strong>Sem leitura</strong></div></div><button className="btn btn-outline btn-small" style={{marginTop:18}} onClick={()=>setNotice('Sem conexão: nenhuma verificação foi executada.')} data-testid="button-verificar-router"><Activity size={14}/> Verificar conexão</button></section>}
-        {section === 'Logs' && <section className="panel"><div className="eyebrow">Eventos da demonstração</div><h2 style={{marginTop:9}}>Logs</h2><LogRows/></section>}
-        {notice && <div className="form-message" role="status" data-testid="status-admin-notice">{notice}</div>}
+          <Metric label="ASSINATURAS" value={String(dashboard.totals.subscriptions)} foot="registros persistidos" icon={<Activity size={14}/>}/>
+        </div>}
+        {records && section === 'Visão geral' && <Overview dashboard={dashboard} onSelect={setSection}/>}
+        {records && section === 'Clientes' && <AdminCustomersTable rows={records.customers} onChanged={()=>setReloadKey(key=>key+1)}/>}
+        {records && section === 'Planos' && <AdminPlansTable rows={records.plans} onChanged={()=>setReloadKey(key=>key+1)}/>}
+        {records && section === 'Pagamentos' && <RecordTable title="Pagamentos" rows={records.payments} columns={[['customer','Cliente'],['provider','Provedor'],['providerReference','Referência'],['amountCents','Valor (centavos)'],['status','Status'],['createdAt','Criado em'],['confirmedAt','Confirmado em']]}/>}
+        {records && section === 'Assinaturas' && <RecordTable title="Assinaturas" rows={records.subscriptions} columns={[['customer','Cliente'],['plan','Plano'],['status','Status'],['startsAt','Início'],['expiresAt','Vencimento'],['createdAt','Criada em']]}/>}
+        {records && section === 'Dispositivos' && <RecordTable title="Dispositivos cadastrados" rows={records.devices} columns={[['customer','Cliente'],['device','Identificação'],['macAddress','MAC'],['ipAddress','IP'],['active','Ativo'],['registeredAt','Cadastro'],['lastSeenAt','Última conexão']]}/>}
+        {section === 'Usuários online' && <section className="panel"><div className="eyebrow">Sessões HotSpot</div><h2 style={{marginTop:9}}>Usuários online</h2><p>Não há integração RouterOS ativa para consultar sessões online. Nenhum dado de sessão é apresentado.</p></section>}
+        {integrations && section === 'MikroTik' && <IntegrationPanel title="RouterOS / MikroTik" data={integrations.routeros}/>}
+        {records && section === 'Logs' && <RecordTable title="Eventos registrados" rows={records.logs} columns={[['createdAt','Data'],['actorType','Ator'],['action','Ação'],['entityType','Entidade'],['entityId','ID'],['ipAddress','IP'],['details','Detalhes']]}/>}
+        {integrations && section === 'Configurações' && <section className="panel"><div className="eyebrow">Prontidão real</div><h2 style={{marginTop:9}}>Integrações e operação</h2><div className="integration-grid">{Object.entries(integrations).map(([name,item])=><IntegrationCard key={name} name={name} data={item}/>)}</div></section>}
       </div>
     </div>
   </main></Shell>;
@@ -362,18 +446,130 @@ function AdminPage() {
 function Metric({label,value,foot,icon}:{label:string;value:string;foot:string;icon:ReactNode}) {
   return <div className="metric-card" data-testid={`metric-${label.toLowerCase().replaceAll(' ','-')}`}><div style={{display:'flex',justifyContent:'space-between',color:'hsl(var(--primary))'}}><span className="metric-label">{label}</span>{icon}</div><div className="metric-value">{value}</div><div className="metric-foot">{foot}</div></div>;
 }
-function Overview({onSelect}:{onSelect:(s:string)=>void}) {
-  return <><section className="panel" style={{marginBottom:15}}><div className="section-head" style={{marginBottom:5}}><div><div className="eyebrow">Visão da operação</div><h2 style={{marginTop:8}}>Resumo operacional</h2></div><span className="status pending"><span className="local-dot"/> Dados do banco</span></div><div className="data-list"><div className="data-row"><span>Clientes cadastrados</span><strong>Indicador no painel superior</strong></div><div className="data-row"><span>Pagamentos</span><strong>Status registrado no banco</strong></div><div className="data-row"><span>MikroTik</span><strong>Consulta disponível somente após configuração</strong></div></div></section><section className="panel"><div className="section-head" style={{marginBottom:4}}><div><div className="eyebrow">Atalhos</div><h2 style={{marginTop:8}}>O que você quer consultar?</h2></div></div><div className="table-tools"><button className="btn btn-outline btn-small" onClick={()=>onSelect('Clientes')} data-testid="button-atalho-clientes"><Users size={14}/> Clientes</button><button className="btn btn-outline btn-small" onClick={()=>onSelect('MikroTik')} data-testid="button-atalho-router"><RouterIcon size={14}/> MikroTik</button><button className="btn btn-outline btn-small" onClick={()=>onSelect('Logs')} data-testid="button-atalho-logs"><ListFilter size={14}/> Logs</button></div><p style={{fontSize:10,color:'hsl(var(--muted-foreground))',marginBottom:0}}>Os indicadores usam registros persistidos no backend.</p></section></>;
+function Overview({dashboard,onSelect}:{dashboard:{totals:{customers:number;activeCustomers:number;expiredCustomers:number;blockedCustomers:number;payments:number;confirmedPayments:number;pendingPayments:number;subscriptions:number;devices:number}}|null;onSelect:(s:string)=>void}) {
+  const totals = dashboard?.totals;
+  return <><section className="panel" style={{marginBottom:15}}><div className="section-head" style={{marginBottom:5}}><div><div className="eyebrow">Visão da operação</div><h2 style={{marginTop:8}}>Resumo do banco local</h2></div><span className="status"><span className="local-dot"/> SQLite</span></div><div className="data-list"><div className="data-row"><span>Clientes cadastrados</span><strong>{totals?.customers ?? '—'}</strong></div><div className="data-row"><span>Assinaturas</span><strong>{totals?.subscriptions ?? '—'}</strong></div><div className="data-row"><span>Pagamentos confirmados</span><strong>{totals?.confirmedPayments ?? '—'}</strong></div><div className="data-row"><span>Dispositivos cadastrados</span><strong>{totals?.devices ?? '—'}</strong></div></div></section><section className="panel"><div className="section-head" style={{marginBottom:4}}><div><div className="eyebrow">Consultas</div><h2 style={{marginTop:8}}>Dados operacionais</h2></div></div><div className="table-tools"><button className="btn btn-outline btn-small" onClick={()=>onSelect('Clientes')}><Users size={14}/> Clientes</button><button className="btn btn-outline btn-small" onClick={()=>onSelect('MikroTik')}><RouterIcon size={14}/> Integração MikroTik</button><button className="btn btn-outline btn-small" onClick={()=>onSelect('Configurações')}><Wrench size={14}/> Prontidão</button></div></section></>;
 }
-function CustomerTools({query,setQuery,filter,setFilter}:{query:string;setQuery:(v:string)=>void;filter:string;setFilter:(v:string)=>void}) {
-  return <div className="table-tools"><label className="search-box"><Search size={14}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar cliente demo" aria-label="Buscar cliente" data-testid="input-busca-cliente"/></label>{['Todos','Ativo','Aguardando','Expirado'].map(item=><button key={item} className={`filter-btn ${filter===item?'active':''}`} onClick={()=>setFilter(item)} data-testid={`filter-cliente-${item.toLowerCase()}`}>{item}</button>)}</div>;
+
+function RecordTable({title,rows,columns}:{title:string;rows:AdminRecord[];columns:Array<[string,string]>}) {
+  return <section className="panel"><div className="eyebrow">Registros persistidos</div><h2 style={{marginTop:9}}>{title}</h2><div className="table-wrap"><table><thead><tr>{columns.map(([,label])=><th key={label}>{label}</th>)}</tr></thead><tbody>{rows.length ? rows.map((row,index)=><tr key={String(row.id ?? index)}>{columns.map(([key])=><td key={key}>{formatRecordValue(key,row[key])}</td>)}</tr>) : <tr><td colSpan={columns.length}>Nenhum registro encontrado no banco.</td></tr>}</tbody></table></div></section>;
 }
-function CustomerTable({rows}:{rows:typeof customers}) {
-  return <div className="table-wrap" data-testid="table-clientes"><table><thead><tr><th>Cliente / usuário demo</th><th>Plano de exemplo</th><th>Situação ilustrativa</th><th>Última conexão</th></tr></thead><tbody>{rows.length ? rows.map((c,i)=><tr key={c.user} data-testid={`row-cliente-${i}`}><td><strong>{c.name}</strong><br/><span style={{color:'hsl(var(--muted-foreground))'}}>{c.user}</span></td><td>{c.plan}</td><td><span className={`status ${c.status!=='Ativo'?'pending':''}`}>{c.status}</span></td><td>{c.last}</td></tr>) : <tr><td colSpan={4}>Nenhum registro de demonstração corresponde ao filtro.</td></tr>}</tbody></table></div>;
+
+function AdminCustomersTable({rows,onChanged}:{rows:AdminRecord[];onChanged:()=>void}) {
+  const [busyID,setBusyID] = useState('');
+  const [error,setError] = useState('');
+  async function setBlocked(id:string,blocked:boolean) {
+    setBusyID(id);
+    setError('');
+    try {
+      const response = await fetch(`/api/admin/customers/${encodeURIComponent(id)}/block`, {
+        method:'PATCH',
+        headers:{'Content-Type':'application/json'},
+        credentials:'include',
+        body:JSON.stringify({blocked}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Não foi possível atualizar o cliente.');
+      onChanged();
+    } catch (actionError) {
+      setError(actionError instanceof Error ? actionError.message : 'Falha ao atualizar o cliente.');
+    } finally {
+      setBusyID('');
+    }
+  }
+  async function removeCustomer(id:string,name:string) {
+    if (!window.confirm(`Remover ${name} e seus pagamentos, assinaturas e dispositivos? Esta ação não pode ser desfeita.`)) return;
+    setBusyID(id);
+    setError('');
+    try {
+      const response = await fetch(`/api/admin/customers/${encodeURIComponent(id)}`, {
+        method:'DELETE',
+        credentials:'include',
+      });
+      if (!response.ok) {
+        const data = await response.json();
+        throw new Error(data.error || 'Não foi possível remover o cliente.');
+      }
+      onChanged();
+    } catch (actionError) {
+      setError(actionError instanceof Error ? actionError.message : 'Falha ao remover o cliente.');
+    } finally {
+      setBusyID('');
+    }
+  }
+  return <section className="panel"><div className="eyebrow">Registros persistidos</div><h2 style={{marginTop:9}}>Clientes</h2>{error && <div className="form-message" role="alert">{error}</div>}<div className="table-wrap"><table><thead><tr><th>Nome</th><th>Usuário</th><th>Telefone</th><th>Status</th><th>Dispositivos</th><th>Vencimento</th><th>Ações</th></tr></thead><tbody>{rows.length ? rows.map(row=>{
+    const id = String(row.id);
+    const name = String(row.name ?? 'Cliente');
+    const blocked = row.status === 'BLOCKED';
+    return <tr key={id}><td>{name}</td><td>{String(row.username ?? '—')}</td><td>{formatRecordValue('phone',row.phone)}</td><td>{String(row.status ?? '—')}</td><td>{String(row.deviceCount ?? 0)}</td><td>{formatRecordValue('expiresAt',row.expiresAt)}</td><td><div className="table-tools"><button className="btn btn-outline btn-small" disabled={busyID===id} onClick={()=>setBlocked(id,!blocked)}>{busyID===id?'Salvando…':blocked?'Desbloquear':'Bloquear'}</button><button className="btn btn-outline btn-small" disabled={busyID===id} onClick={()=>removeCustomer(id,name)}>Remover</button></div></td></tr>;
+  }) : <tr><td colSpan={7}>Nenhum cliente cadastrado.</td></tr>}</tbody></table></div></section>;
 }
-function LogRows() {
-  const rows=[['09:42:17','INFO','marina.demo · evento ilustrativo de login'],['09:16:03','INFO','Prévia local iniciada sem conexão externa'],['Ontem 20:31','AVISO','lucia.demo · exemplo de pagamento pendente'],['Ontem 18:04','INFO','Nenhuma alteração enviada ao RouterOS']];
-  return <div style={{marginTop:15}}>{rows.map((r,i)=><div className="log-line" key={i} data-testid={`log-demo-${i}`}><span className="log-time">{r[0]}</span><span className="log-level">{r[1]}</span><span>{r[2]}</span></div>)}</div>;
+
+function AdminPlansTable({rows,onChanged}:{rows:AdminRecord[];onChanged:()=>void}) {
+  const [prices,setPrices] = useState<Record<string,string>>({});
+  const [busyID,setBusyID] = useState('');
+  const [message,setMessage] = useState('');
+  const [error,setError] = useState('');
+  useEffect(() => {
+    const next:Record<string,string> = {};
+    for (const row of rows) {
+      next[String(row.id)] = (Number(row.priceCents ?? 0)/100).toFixed(2);
+    }
+    setPrices(next);
+  }, [rows]);
+  async function savePrice(id:string) {
+    const raw = prices[id]?.trim().replace(',','.');
+    const value = Number(raw);
+    if (!raw || !Number.isFinite(value) || value < 0 || !/^\d+(\.\d{1,2})?$/.test(raw)) {
+      setError('Informe um preço válido, com até duas casas decimais.');
+      setMessage('');
+      return;
+    }
+    setBusyID(id);
+    setError('');
+    setMessage('');
+    try {
+      const response = await fetch(`/api/admin/plans/${encodeURIComponent(id)}`, {
+        method:'PATCH',
+        headers:{'Content-Type':'application/json'},
+        credentials:'include',
+        body:JSON.stringify({priceCents:Math.round(value*100)}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Não foi possível salvar o preço.');
+      setMessage('Preço atualizado. O novo valor será usado nas próximas cobranças.');
+      onChanged();
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Falha ao atualizar o preço.');
+    } finally {
+      setBusyID('');
+    }
+  }
+  return <section className="panel"><div className="eyebrow">Planos cadastrados</div><h2 style={{marginTop:9}}>Preços</h2><p>Altere o preço diretamente no sistema. Cobranças já criadas mantêm o valor original; as próximas usam o novo valor.</p>{message && <div className="form-message" role="status">{message}</div>}{error && <div className="form-message" role="alert">{error}</div>}<div className="table-wrap"><table><thead><tr><th>Plano</th><th>Duração</th><th>Dispositivos</th><th>Preço (R$)</th><th>Ação</th></tr></thead><tbody>{rows.length ? rows.map(row=>{
+    const id = String(row.id);
+    return <tr key={id}><td>{String(row.name ?? '—')}</td><td>{String(row.durationDays ?? '—')} dias</td><td>{String(row.maxDevices ?? '—')}</td><td><label className="field" style={{margin:0}}><span className="sr-only">Preço em reais para {String(row.name ?? 'plano')}</span><input type="number" min="0" step="0.01" value={prices[id] ?? ''} onChange={event=>setPrices(current=>({...current,[id]:event.target.value}))}/></label></td><td><button className="btn btn-outline btn-small" type="button" disabled={busyID===id} onClick={()=>savePrice(id)}>{busyID===id?'Salvando…':'Salvar preço'}</button></td></tr>;
+  }) : <tr><td colSpan={5}>Nenhum plano cadastrado.</td></tr>}</tbody></table></div></section>;
+}
+
+function formatRecordValue(key:string,value:unknown) {
+  if (value === null || value === undefined || value === '') return '—';
+  if (key === 'active') return value === true || value === 1 ? 'Sim' : 'Não';
+  if (key === 'priceCents' || key === 'amountCents') return `R$ ${(Number(value)/100).toFixed(2).replace('.',',')}`;
+  if (typeof value === 'string' && (key.endsWith('At') || key === 'createdAt')) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleString('pt-BR');
+  }
+  return String(value);
+}
+
+function IntegrationPanel({title,data}:{title:string;data:IntegrationState[string]|undefined}) {
+  if (!data) return <section className="panel"><h2>{title}</h2><p>Status da integração indisponível.</p></section>;
+  return <section className="panel"><div className="eyebrow">Estado informado pelo backend</div><h2 style={{marginTop:9}}>{title}</h2><p>{data.status}</p><div className="data-list"><div className="data-row"><span>Implementada</span><strong>{data.implemented?'Sim':'Não'}</strong></div><div className="data-row"><span>Configurada</span><strong>{data.configured?'Sim':'Não'}</strong></div></div></section>;
+}
+
+function IntegrationCard({name,data}:{name:string;data:IntegrationState[string]}) {
+  const title = ({sqlite:'SQLite local',payments:'Pagamentos / PIX',routeros:'RouterOS / MikroTik',expiration:'Expiração',backup:'Backup'} as Record<string,string>)[name] ?? name;
+  return <article className="panel"><div className="eyebrow">{title}</div><h3 style={{marginTop:8}}>{data.implemented?'Implementada':'Pendente'}</h3><p style={{fontSize:12,lineHeight:1.55}}>{data.status}</p>{data.detail && <p style={{fontSize:11}}>{data.detail}</p>}{data.configured !== undefined && <div className="data-row"><span>Configuração preenchida</span><strong>{data.configured?'Sim':'Não'}</strong></div>}{data.credentialsPresent !== undefined && <div className="data-row"><span>Credenciais preenchidas</span><strong>{data.credentialsPresent?'Sim':'Não'}</strong></div>}{data.automatic !== undefined && <div className="data-row"><span>Automática</span><strong>{data.automatic?'Sim':'Não'}</strong></div>}{data.configuration && <div className="data-list">{Object.entries(data.configuration).map(([key,value])=><div className="data-row" key={key}><span>{key}</span><strong>{value?'Configurado':'Ausente'}</strong></div>)}</div>}{data.availableProviders && <div className="data-list">{Object.entries(data.availableProviders).map(([key,value])=><div className="data-row" key={key}><span>{key}</span><strong>{value?'Adaptador disponível':'Adaptador pendente'}</strong></div>)}</div>}</article>;
 }
 
 function InstallPage() {
@@ -391,8 +587,8 @@ function InstallPage() {
     return <NotFound />;
   }
   return <Shell><main className="page">
-    <div className="eyebrow">MikroTik-only · guia do operador</div><h1 style={{maxWidth:760}}>Do protótipo ao HotSpot real.</h1><p className="lede">Esta interface é uma prévia local. O RouterOS pode servir páginas estáticas do HotSpot, mas esta aplicação React não fala com roteadores, gateway PIX ou banco de clientes.</p>
-    <div className="warning-panel" style={{marginTop:26}} data-testid="notice-sem-integracao"><strong>Antes de começar:</strong> nada nesta página cria usuários, ativa pagamentos ou altera um MikroTik. Planeje uma implantação separada e teste em equipamento de laboratório.</div>
+    <div className="eyebrow">MikroTik-only · guia do operador</div><h1 style={{maxWidth:760}}>Instalação e configuração</h1><p className="lede">O backend oferece integração por REST HTTPS e provedores de pagamento no servidor. A operação depende das credenciais e do ambiente configurados, e ainda precisa ser validada no equipamento real antes de produção.</p>
+    <div className="warning-panel" style={{marginTop:26}} data-testid="notice-sem-integracao"><strong>Antes de começar:</strong> esta página não aplica configurações no roteador. Consulte a prontidão das integrações no painel e faça testes controlados no MikroTik antes de atender clientes.</div>
     <div className="install-grid">
       <section className="panel"><div className="eyebrow">Checklist de instalação</div><h2 style={{marginTop:9}}>Preparar com cuidado</h2>
         {['Defina o perfil de velocidade, limite de sessões e política de validade no RouterOS.','Crie e teste o servidor HotSpot em uma rede isolada antes de atender clientes.','Adapte os arquivos estáticos ao diretório e às variáveis de HotSpot disponíveis na sua versão.','Configure DNS, certificado e redirecionamento do portal conforme a rede local.','Documente suporte, regras de renovação, privacidade e retenção de dados.'].map((text,i)=><div className="check-item" key={text} data-testid={`checklist-item-${i+1}`}><span className="check-num">0{i+1}</span><span>{text}</span></div>)}
@@ -405,7 +601,7 @@ function InstallPage() {
         {['Criar ou revisar interfaces, bridge, DHCP, DNS e firewall.','Habilitar HotSpot, configurar perfil, diretório de arquivos e política de login.','Definir usuários/perfis, limites de sessão e contabilização ou RADIUS.','Importar arquivos estáticos e testar redirecionamento em dispositivos reais.'].map((x,i)=><div className="check-item" key={x} data-testid={`terminal-item-${i+1}`}><Wrench size={15} color="hsl(var(--accent))"/><span>{x}</span></div>)}
       </section>
       <section className="panel"><div className="eyebrow">Integrações à parte</div><h2 style={{marginTop:9}}>Mapeamento por provedor</h2>
-        {['Gateway PIX: credenciais protegidas no backend, webhooks e confirmação verificável.','Cadastro de clientes: backend com autenticação, autorização e política de privacidade.','RouterOS API: serviço intermediário com acesso mínimo, rede protegida e auditoria.','Nunca coloque senha de roteador, chave PIX ou token em HTML, JavaScript ou localStorage.'].map((x,i)=><div className="check-item" key={x} data-testid={`integracao-item-${i+1}`}><LockKeyhole size={15} color="hsl(var(--primary))"/><span>{x}</span></div>)}
+        {['Mercado Pago PIX: cria cobrança/QR e consulta o status diretamente na API; requer token privado no backend.','InfinitePay: adaptador ainda pendente; não selecione até implementar e validar com a API oficial.','RouterOS: REST HTTPS prepara usuários HotSpot, libera após pagamento e bloqueia/desconecta ao bloquear ou expirar.','Expiração: verificação automática a cada minuto quando RouterOS está configurado.','Nunca coloque senha de roteador, chave PIX ou token em HTML, JavaScript ou localStorage.'].map((x,i)=><div className="check-item" key={x} data-testid={`integracao-item-${i+1}`}><LockKeyhole size={15} color="hsl(var(--primary))"/><span>{x}</span></div>)}
       </section>
     </div>
     <div style={{display:'flex',gap:10,flexWrap:'wrap',marginTop:24}}><a className="btn" href={`${import.meta.env.BASE_URL}ernestonet-mikrotik-kit.zip`} download data-testid="link-download-routeros-kit">Baixar arquivos HotSpot e scripts <ArrowRight size={14}/></a><Link href="/admin" className="btn btn-outline" data-testid="button-voltar-admin">Voltar ao painel</Link><Link href="/" className="btn btn-outline" data-testid="button-ver-portal">Ver prévia do portal</Link></div>

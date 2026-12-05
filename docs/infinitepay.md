@@ -1,23 +1,34 @@
-# InfinitePay
+# Provedores de pagamento
 
-InfinitePay é a única integração externa permitida.
+## Mercado Pago PIX
 
-Não coloque token, segredo ou chave privada no frontend, nos arquivos HTML/JS ou no arquivo `.env` copiado para o pendrive.
+O adaptador integrado cria cobranças PIX no endpoint oficial de pagamentos, recebe o QR copia-e-cola/imagem e consulta a cobrança diretamente no provedor. A liberação só ocorre quando a consulta confirmar status `approved`, referência externa, valor e moeda BRL, e o RouterOS confirmar a ativação do usuário.
 
-Configure no container:
+Configure no ambiente privado do backend:
 
-- `INFINITEPAY_CREATE_URL`
-- `INFINITEPAY_CHECK_URL`
-- `INFINITEPAY_TOKEN`
-- `INFINITEPAY_WEBHOOK_SECRET`
+- `PAYMENT_PROVIDER=mercadopago`
+- `MERCADOPAGO_ACCESS_TOKEN=<token privado de produção>`
 
-Os endpoints de criação e consulta devem ser fornecidos pelo contrato da conta InfinitePay. A implementação não inventa URLs ou credenciais.
+O e-mail é solicitado no cadastro e enviado ao Mercado Pago como dado do pagador. A interface nunca recebe o access token.
 
-Estado atual:
+## Como adicionar outro provedor
 
-- Cobrança local: implementada.
-- Proteção contra confirmação duplicada: implementada no banco.
-- Ativação de assinatura após confirmação: implementada.
-- Consulta automática à API InfinitePay: exige credenciais e endpoints reais.
-- Confirmação recebida: exige `Authorization: Bearer <INFINITEPAY_WEBHOOK_SECRET>`.
-- Alteração no MikroTik após confirmação: preparada como integração separada e não executada.
+Os meios de pagamento implementam `backend/internal/payment.Provider`:
+
+- `CreatePIX(ctx, intent)` cria a cobrança e retorna referência do provedor, QR copia-e-cola e imagem Base64.
+- `Verify(ctx, reference)` consulta a API oficial e retorna referência, status, valor em centavos, moeda e referência externa local.
+
+Registre uma factory com `payment.Register("nome", factory)` e selecione-a com `PAYMENT_PROVIDER=nome`. A confirmação comum valida referência externa, valor e moeda antes de ativar a assinatura e pedir ao RouterOS para liberar o HotSpot.
+
+Não trate webhook não autenticado, callback do browser ou resposta do próprio cliente como prova de pagamento. Adaptadores novos precisam validar a transação pela API autenticada do provedor, suportar idempotência e ter testes para valor/moeda/referência e estados não pagos.
+
+## InfinitePay e demais
+
+InfinitePay ainda não tem adaptador implementado. Não selecione `PAYMENT_PROVIDER=infinitepay` até que o adaptador seja desenvolvido e verificado contra a documentação/credenciais oficiais da conta. O mesmo vale para outros provedores. A arquitetura reduz o trabalho para integrar novos meios, mas não significa que todos já estejam ativos.
+
+## Prontidão
+
+- Mercado Pago PIX: adaptador implementado e coberto com testes HTTP simulados; falta configurar credencial real e executar transações reais.
+- InfinitePay: adaptador pendente; precisa da documentação atual da API e credenciais.
+- MikroTik: ativação integrada com REST HTTPS, mas requer usuário HotSpot pré-criado no cadastro e validação no roteador real.
+- Codespace: não realiza pagamento nem altera roteador real.

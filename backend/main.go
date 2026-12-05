@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"log"
@@ -41,6 +42,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	backend.StartExpirationWorker(context.Background(), time.Minute)
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           backend,

@@ -1,12 +1,15 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
+
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"ernestonet/backend/internal/payment"
+	"ernestonet/backend/internal/routeros"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -21,10 +26,20 @@ type Server struct {
 	db        *sql.DB
 	staticDir string
 	mux       *http.ServeMux
+	router    *routeros.Client
+	payment   payment.Provider
 }
 
 func New(db *sql.DB, staticDir string) (*Server, error) {
-	s := &Server{db: db, staticDir: staticDir, mux: http.NewServeMux()}
+	router, err := routeros.FromEnv()
+	if err != nil {
+		return nil, err
+	}
+	paymentProvider, err := payment.FromEnv()
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{db: db, staticDir: staticDir, mux: http.NewServeMux(), router: router, payment: paymentProvider}
 	if err := s.bootstrapAdmin(); err != nil {
 		return nil, err
 	}
@@ -48,9 +63,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/customer/me", s.customerProfile)
 	s.mux.HandleFunc("/api/admin/login", s.adminLogin)
 	s.mux.HandleFunc("/api/admin/dashboard", s.adminDashboard)
+	s.mux.HandleFunc("/api/admin/records", s.adminRecords)
+	s.mux.HandleFunc("/api/admin/integrations", s.adminIntegrations)
+	s.mux.HandleFunc("/api/admin/customers/", s.adminCustomer)
+	s.mux.HandleFunc("/api/admin/plans/", s.adminPlan)
 	s.mux.HandleFunc("/api/admin/logout", s.logout)
 	s.mux.HandleFunc("/api/payments/create", s.createPayment)
-	s.mux.HandleFunc("/api/payments/confirm", s.confirmPayment)
+	s.mux.HandleFunc("/api/customer/payments/", s.checkCustomerPayment)
 	s.mux.HandleFunc("/api/subscriptions/expire", s.expireSubscriptions)
 
 	if _, err := os.Stat(s.staticDir); err == nil {
@@ -188,7 +207,21 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "Plano inválido"})
 		return
 	}
+	if s.router != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		err := s.router.EnsureUser(ctx, in.Username, in.Password)
+		cancel()
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Não foi possível preparar o usuário HotSpot no MikroTik; cadastro não concluído"})
+			return
+		}
+	}
 	if err := tx.Commit(); err != nil {
+		if s.router != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			_ = s.router.RemoveUser(ctx, in.Username)
+			cancel()
+		}
 		writeJSON(w, 500, map[string]any{"error": "Erro ao salvar cadastro"})
 		return
 	}
@@ -323,16 +356,17 @@ func (s *Server) customerProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var subscription struct {
+		PlanID     string
 		PlanName   string
 		Duration   int
 		MaxDevices int
 		Status     string
 		ExpiresAt  sql.NullString
 	}
-	err = s.db.QueryRow(`SELECT p.name,p.duration_days,p.max_devices,s.status,s.expires_at
+	err = s.db.QueryRow(`SELECT p.id,p.name,p.duration_days,p.max_devices,s.status,s.expires_at
 		FROM subscriptions s JOIN plans p ON p.id=s.plan_id
 		WHERE s.customer_id=? ORDER BY s.created_at DESC LIMIT 1`, customerID).
-		Scan(&subscription.PlanName, &subscription.Duration, &subscription.MaxDevices, &subscription.Status, &subscription.ExpiresAt)
+		Scan(&subscription.PlanID, &subscription.PlanName, &subscription.Duration, &subscription.MaxDevices, &subscription.Status, &subscription.ExpiresAt)
 	if err != nil && err != sql.ErrNoRows {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar assinatura"})
 		return
@@ -395,7 +429,7 @@ func (s *Server) customerProfile(w http.ResponseWriter, r *http.Request) {
 			"expiresAt": nullableString(profile.ExpiresAt),
 		},
 		"subscription": map[string]any{
-			"plan": subscription.PlanName, "durationDays": subscription.Duration,
+			"planId": subscription.PlanID, "plan": subscription.PlanName, "durationDays": subscription.Duration,
 			"maxDevices": subscription.MaxDevices, "status": subscription.Status,
 			"expiresAt": nullableString(subscription.ExpiresAt),
 		},
@@ -481,15 +515,341 @@ func (s *Server) adminDashboard(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeAdmin(w, r) {
 		return
 	}
-	var customers, active, pending, confirmed int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM customers`).Scan(&customers)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM customers WHERE status='ACTIVE'`).Scan(&active)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM payments WHERE status='PENDING'`).Scan(&pending)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM payments WHERE status='CONFIRMED'`).Scan(&confirmed)
-	writeJSON(w, 200, map[string]any{"totals": map[string]int{
-		"customers": customers, "activeCustomers": active,
-		"pendingPayments": pending, "confirmedPayments": confirmed,
+	var totalCustomers, activeCustomers, expiredCustomers, blockedCustomers int
+	if err := s.db.QueryRow(`SELECT COUNT(*),
+		COALESCE(SUM(status='ACTIVE'),0),COALESCE(SUM(status='EXPIRED'),0),COALESCE(SUM(status='BLOCKED'),0)
+		FROM customers`).Scan(&totalCustomers, &activeCustomers, &expiredCustomers, &blockedCustomers); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar clientes"})
+		return
+	}
+	var totalPayments, pendingPayments, confirmedPayments int
+	if err := s.db.QueryRow(`SELECT COUNT(*),COALESCE(SUM(status='PENDING'),0),COALESCE(SUM(status='CONFIRMED'),0)
+		FROM payments`).Scan(&totalPayments, &pendingPayments, &confirmedPayments); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar pagamentos"})
+		return
+	}
+	var subscriptions, devices int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions`).Scan(&subscriptions); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar assinaturas"})
+		return
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM devices WHERE active=1 AND removed_at IS NULL`).Scan(&devices); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar dispositivos"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"totals": map[string]int{
+		"customers": totalCustomers, "activeCustomers": activeCustomers,
+		"expiredCustomers": expiredCustomers, "blockedCustomers": blockedCustomers,
+		"payments": totalPayments, "pendingPayments": pendingPayments,
+		"confirmedPayments": confirmedPayments, "subscriptions": subscriptions,
+		"devices": devices,
 	}})
+}
+
+func (s *Server) adminRecords(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.authorizeAdmin(w, r) {
+		return
+	}
+	queries := map[string]string{
+		"customers": `SELECT c.id,c.name,c.username,c.phone,c.status,c.starts_at AS startsAt,c.expires_at AS expiresAt,c.created_at AS createdAt,
+			(SELECT COUNT(*) FROM devices d WHERE d.customer_id=c.id AND d.removed_at IS NULL) AS deviceCount
+			FROM customers c ORDER BY c.created_at DESC LIMIT 500`,
+		"plans": `SELECT id,name,price_cents AS priceCents,duration_days AS durationDays,max_devices AS maxDevices,active,created_at AS createdAt
+			FROM plans ORDER BY created_at DESC LIMIT 200`,
+		"payments": `SELECT p.id,c.name AS customer,p.provider,p.provider_reference AS providerReference,p.amount_cents AS amountCents,p.status,p.created_at AS createdAt,p.confirmed_at AS confirmedAt
+			FROM payments p JOIN customers c ON c.id=p.customer_id ORDER BY p.created_at DESC LIMIT 500`,
+		"subscriptions": `SELECT s.id,c.name AS customer,p.name AS plan,s.status,s.starts_at AS startsAt,s.expires_at AS expiresAt,s.created_at AS createdAt
+			FROM subscriptions s JOIN customers c ON c.id=s.customer_id JOIN plans p ON p.id=s.plan_id ORDER BY s.created_at DESC LIMIT 500`,
+		"devices": `SELECT d.id,c.name AS customer,d.name AS device,d.mac_address AS macAddress,d.ip_address AS ipAddress,d.active,d.registered_at AS registeredAt,d.last_seen_at AS lastSeenAt
+			FROM devices d JOIN customers c ON c.id=d.customer_id WHERE d.removed_at IS NULL ORDER BY d.registered_at DESC LIMIT 500`,
+		"logs": `SELECT id,actor_type AS actorType,actor_id AS actorId,action,entity_type AS entityType,entity_id AS entityId,ip_address AS ipAddress,details,created_at AS createdAt
+			FROM audit_logs ORDER BY created_at DESC LIMIT 200`,
+	}
+	result := make(map[string][]map[string]any, len(queries))
+	for key, query := range queries {
+		rows, err := s.queryRows(query)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar " + key})
+			return
+		}
+		result[key] = rows
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) queryRows(query string) ([]map[string]any, error) {
+	rows, err := s.db.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	result := make([]map[string]any, 0)
+	for rows.Next() {
+		values := make([]any, len(columns))
+		destinations := make([]any, len(columns))
+		for i := range values {
+			destinations[i] = &values[i]
+		}
+		if err := rows.Scan(destinations...); err != nil {
+			return nil, err
+		}
+		row := make(map[string]any, len(columns))
+		for i, value := range values {
+			if bytes, ok := value.([]byte); ok {
+				row[columns[i]] = string(bytes)
+			} else {
+				row[columns[i]] = value
+			}
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+func (s *Server) adminIntegrations(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	if !s.authorizeAdmin(w, r) {
+		return
+	}
+	dbStatus := "connected"
+	if err := s.db.Ping(); err != nil {
+		dbStatus = "error"
+	}
+	paymentConfig := map[string]bool{
+		"mercadoPagoToken": strings.TrimSpace(os.Getenv("MERCADOPAGO_ACCESS_TOKEN")) != "",
+	}
+	selectedProvider := strings.ToLower(strings.TrimSpace(os.Getenv("PAYMENT_PROVIDER")))
+	if selectedProvider == "" {
+		selectedProvider = "mercadopago"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sqlite": map[string]any{
+			"implemented": true, "status": dbStatus, "detail": "Banco local ativo; não foi possível avaliar NAND ou persistência do MikroTik neste ambiente.",
+		},
+		"payments": map[string]any{
+			"implemented": true, "configured": s.payment != nil,
+			"provider": selectedProvider, "configuration": paymentConfig,
+			"availableProviders": map[string]bool{"mercadopago": true, "infinitepay": false},
+			"status":             "Mercado Pago PIX cria QR e consulta o pagamento na API oficial; novos provedores implementam a interface Provider. InfinitePay ainda precisa do adaptador próprio.",
+		},
+		"routeros": map[string]any{
+			"implemented": true, "configured": s.router != nil,
+			"status": "REST cria usuário HotSpot desabilitado no cadastro e libera/bloqueia o acesso; integração física ainda não foi verificada.",
+		},
+		"expiration": map[string]any{
+			"implemented": true, "automatic": s.router != nil,
+			"status": "Com RouterOS configurado, o servidor verifica expirações a cada minuto e bloqueia no MikroTik antes de marcar como expirado.",
+		},
+		"backup": map[string]any{
+			"implemented": false, "automatic": false,
+			"status": "Há scripts manuais; backup consistente online, restauração validada e destino USB no MikroTik não foram testados.",
+		},
+	})
+}
+
+func (s *Server) adminCustomer(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAdmin(w, r) {
+		return
+	}
+	path := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/admin/customers/"), "/")
+	parts := strings.Split(path, "/")
+	if len(parts) == 0 || parts[0] == "" || len(parts) > 2 || (len(parts) == 2 && parts[1] != "block") {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cliente não encontrado"})
+		return
+	}
+	customerID := parts[0]
+	if len(parts) == 2 {
+		s.setCustomerBlocked(w, r, customerID)
+		return
+	}
+	if r.Method != http.MethodDelete {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if s.router == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Configure a conexão segura com RouterOS antes de remover clientes"})
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao remover cliente"})
+		return
+	}
+	defer tx.Rollback()
+	var username string
+	if err := tx.QueryRow(`SELECT username FROM customers WHERE id=?`, customerID).Scan(&username); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cliente não encontrado"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	if err := s.router.RemoveUser(ctx, username); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Não foi possível remover o acesso do cliente no MikroTik; o cadastro foi mantido"})
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE subject_type='CUSTOMER' AND subject_id=?`, customerID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao remover sessões do cliente"})
+		return
+	}
+	result, err := tx.Exec(`DELETE FROM customers WHERE id=?`, customerID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao remover cliente"})
+		return
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao confirmar remoção"})
+		return
+	}
+	if affected == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cliente não encontrado"})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao confirmar remoção"})
+		return
+	}
+	s.audit("ADMIN", s.adminActorID(r), "CUSTOMER_DELETED", "customer", customerID, r.RemoteAddr, nil)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) adminPlan(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeAdmin(w, r) {
+		return
+	}
+	planID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/admin/plans/"), "/")
+	if planID == "" || strings.Contains(planID, "/") {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Plano não encontrado"})
+		return
+	}
+	if r.Method != http.MethodPatch {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var input struct {
+		PriceCents *int64 `json:"priceCents"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	if input.PriceCents == nil || *input.PriceCents < 0 || *input.PriceCents > 100_000_000 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Informe priceCents entre 0 e 100000000"})
+		return
+	}
+	result, err := s.db.Exec(`UPDATE plans SET price_cents=?,updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
+		*input.PriceCents, planID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao atualizar o preço"})
+		return
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao confirmar o preço"})
+		return
+	}
+	if affected == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Plano não encontrado"})
+		return
+	}
+	s.audit("ADMIN", s.adminActorID(r), "PLAN_PRICE_UPDATED", "plan", planID, r.RemoteAddr,
+		map[string]any{"priceCents": *input.PriceCents})
+	writeJSON(w, http.StatusOK, map[string]any{"id": planID, "priceCents": *input.PriceCents})
+}
+
+func (s *Server) setCustomerBlocked(w http.ResponseWriter, r *http.Request, customerID string) {
+	if r.Method != http.MethodPatch {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var in struct {
+		Blocked *bool `json:"blocked"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.Blocked == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Informe blocked como true ou false"})
+		return
+	}
+	if s.router == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Configure a conexão segura com RouterOS para alterar o acesso à internet"})
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao iniciar atualização"})
+		return
+	}
+	defer tx.Rollback()
+	var username, previousStatus, newStatus string
+	err = tx.QueryRow(`SELECT username,status,CASE
+		WHEN expires_at IS NULL THEN 'PENDING'
+		WHEN julianday(expires_at)>julianday('now') THEN 'ACTIVE'
+		ELSE 'EXPIRED' END FROM customers WHERE id=?`, customerID).
+		Scan(&username, &previousStatus, &newStatus)
+	if err == sql.ErrNoRows {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cliente não encontrado"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao consultar cliente"})
+		return
+	}
+	action := "CUSTOMER_UNBLOCKED"
+	if *in.Blocked {
+		action = "CUSTOMER_BLOCKED"
+		newStatus = "BLOCKED"
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	allowed := newStatus == "ACTIVE"
+	if err := s.router.ChangeAccess(ctx, username, allowed); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "RouterOS não confirmou a alteração de acesso; o status do cadastro não foi alterado"})
+		return
+	}
+	if _, err := tx.Exec(`UPDATE customers SET status=?,updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
+		newStatus, customerID); err != nil {
+		_ = s.router.ChangeAccess(context.Background(), username, previousStatus == "ACTIVE")
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao salvar status; foi tentada a reversão no MikroTik"})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		_ = s.router.ChangeAccess(context.Background(), username, previousStatus == "ACTIVE")
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Erro ao confirmar status; foi tentada a reversão no MikroTik"})
+		return
+	}
+	s.audit("ADMIN", s.adminActorID(r), action, "customer", customerID, r.RemoteAddr, map[string]any{"status": newStatus})
+	writeJSON(w, http.StatusOK, map[string]any{"id": customerID, "status": newStatus, "internetAllowed": allowed})
+}
+
+func providerName(provider payment.Provider) string {
+	if provider == nil {
+		return ""
+	}
+	return provider.Name()
+}
+
+func (s *Server) adminActorID(r *http.Request) string {
+	cookie, err := r.Cookie("ernestonet_admin")
+	if err != nil {
+		return ""
+	}
+	var id string
+	_ = s.db.QueryRow(`SELECT subject_id FROM sessions WHERE subject_type='ADMIN' AND token_hash=?`,
+		tokenHash(cookie.Value)).Scan(&id)
+	return id
 }
 
 func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
@@ -552,6 +912,10 @@ func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.payment == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Nenhum provedor de pagamento está configurado"})
+		return
+	}
 	var in struct {
 		PlanID string `json:"planId"`
 	}
@@ -562,8 +926,18 @@ func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
 		in.PlanID = "ernestonet-30d"
 	}
 	var amount int64
-	if err := s.db.QueryRow(`SELECT price_cents FROM plans WHERE id=? AND active=1`, in.PlanID).Scan(&amount); err != nil {
+	var planName string
+	if err := s.db.QueryRow(`SELECT price_cents,name FROM plans WHERE id=? AND active=1`, in.PlanID).Scan(&amount, &planName); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "Plano inválido"})
+		return
+	}
+	if amount <= 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "O preço do plano precisa ser configurado pelo administrador"})
+		return
+	}
+	var customerEmail string
+	if err := s.db.QueryRow(`SELECT COALESCE(email,'') FROM customers WHERE id=?`, customerID).Scan(&customerEmail); err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Conta de cliente não encontrada"})
 		return
 	}
 	var subscriptionID string
@@ -585,65 +959,129 @@ func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível criar cobrança"})
 		return
 	}
-	provider := os.Getenv("INFINITEPAY_PROVIDER")
-	if provider == "" {
-		provider = "infinitepay"
-	}
-	reference, err := randomID("charge")
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível criar referência de cobrança"})
+	provider := s.payment.Name()
+	if _, err := s.db.Exec(`INSERT INTO payments(id,customer_id,subscription_id,plan_id,provider,provider_reference,amount_cents,status)
+		VALUES(?,?,?,?,?,NULL,?, 'PENDING')`, paymentID, customerID, subscriptionID, in.PlanID, provider, amount); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "Não foi possível criar cobrança"})
 		return
 	}
-	if _, err := s.db.Exec(`INSERT INTO payments(id,customer_id,subscription_id,plan_id,provider,provider_reference,amount_cents,status)
-		VALUES(?,?,?,?,?,?,?, 'PENDING')`, paymentID, customerID, subscriptionID, in.PlanID, provider, reference, amount); err != nil {
-		writeJSON(w, 400, map[string]any{"error": "Não foi possível criar cobrança"})
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	charge, err := s.payment.CreatePIX(ctx, payment.Intent{
+		ID: paymentID, AmountCents: amount,
+		Description: planName, PayerEmail: customerEmail,
+	})
+	cancel()
+	if err != nil {
+		_, _ = s.db.Exec(`UPDATE payments SET status='FAILED',updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`, paymentID)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "O provedor não conseguiu criar o PIX; nenhuma liberação foi feita"})
+		return
+	}
+	if _, err := s.db.Exec(`UPDATE payments SET provider_reference=?,pix_payload=?,qr_code_base64=?,updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?`,
+		charge.Reference, charge.QRText, charge.QRBase64, paymentID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Cobrança criada pelo provedor, mas não foi possível registrar a referência local"})
 		return
 	}
 	s.audit("CUSTOMER", customerID, "PAYMENT_CREATED", "payment", paymentID, r.RemoteAddr, nil)
 	writeJSON(w, 201, map[string]any{
 		"payment": map[string]any{
-			"id": paymentID, "providerReference": reference, "amountCents": amount,
+			"id": paymentID, "provider": provider, "providerReference": charge.Reference, "amountCents": amount,
 			"status": "PENDING", "subscriptionId": subscriptionID,
+			"pixCopyPaste": charge.QRText, "qrCodeBase64": charge.QRBase64,
 		},
-		"configured": os.Getenv("INFINITEPAY_CREATE_URL") != "" && os.Getenv("INFINITEPAY_TOKEN") != "",
+		"integrationImplemented": true,
 	})
 }
 
-func (s *Server) confirmPayment(w http.ResponseWriter, r *http.Request) {
+func (s *Server) checkCustomerPayment(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	secret := os.Getenv("INFINITEPAY_WEBHOOK_SECRET")
-	provided := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-	if secret == "" || len(secret) != len(provided) || subtle.ConstantTimeCompare([]byte(secret), []byte(provided)) != 1 {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Webhook de pagamento não autorizado"})
+	customerID, ok := s.customerID(w, r)
+	if !ok {
 		return
 	}
-	var in struct {
-		PaymentID, ProviderReference, TXID string
-	}
-	if !readJSON(w, r, &in) {
+	if s.payment == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Nenhum provedor de pagamento está configurado"})
 		return
 	}
-	tx, err := s.db.Begin()
+	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/customer/payments/"), "/"), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] != "check" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Pagamento não encontrado"})
+		return
+	}
+	paymentID := parts[0]
+	var providerName, providerReference, status, subscriptionID, planID, customerUsername string
+	var amount int64
+	err := s.db.QueryRow(`SELECT p.provider,p.provider_reference,p.status,p.subscription_id,p.plan_id,p.amount_cents,c.username
+		FROM payments p JOIN customers c ON c.id=p.customer_id WHERE p.id=? AND p.customer_id=?`,
+		paymentID, customerID).Scan(&providerName, &providerReference, &status, &subscriptionID, &planID, &amount, &customerUsername)
 	if err != nil {
-		writeJSON(w, 500, map[string]any{"error": "Erro interno"})
-		return
-	}
-	defer tx.Rollback()
-	var status, subscriptionID, customerID, planID string
-	err = tx.QueryRow(`SELECT status,subscription_id,customer_id,plan_id FROM payments WHERE id=?`, in.PaymentID).
-		Scan(&status, &subscriptionID, &customerID, &planID)
-	if err != nil {
-		writeJSON(w, 404, map[string]any{"error": "Pagamento não encontrado"})
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Pagamento não encontrado"})
 		return
 	}
 	if status == "CONFIRMED" {
-		tx.Rollback()
-		writeJSON(w, 200, map[string]any{"ok": true, "idempotent": true})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "CONFIRMED"})
 		return
 	}
+	if providerName != s.payment.Name() || providerReference == "" {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "Provedor ou referência da cobrança não corresponde à configuração atual"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	verified, err := s.payment.Verify(ctx, providerReference)
+	cancel()
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Não foi possível consultar o pagamento diretamente no provedor"})
+		return
+	}
+	if verified.Reference != providerReference || verified.ExternalRef != paymentID ||
+		verified.AmountCents != amount || verified.Currency != "BRL" {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "Os dados confirmados pelo provedor não correspondem à cobrança"})
+		return
+	}
+	if verified.Status != "approved" {
+		switch verified.Status {
+		case "rejected", "cancelled", "refunded", "charged_back":
+			_, _ = s.db.Exec(`UPDATE payments SET status='FAILED',updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=? AND status='PENDING'`, paymentID)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": strings.ToUpper(verified.Status)})
+		return
+	}
+	if s.router == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Pagamento aprovado, mas o RouterOS não está configurado para liberar o acesso"})
+		return
+	}
+	var customerStatus string
+	if err := s.db.QueryRow(`SELECT status FROM customers WHERE id=?`, customerID).Scan(&customerStatus); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível consultar o cliente"})
+		return
+	}
+	if customerStatus == "BLOCKED" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Cliente bloqueado pelo administrador; acesso não liberado"})
+		return
+	}
+	ctx, cancel = context.WithTimeout(r.Context(), 8*time.Second)
+	err = s.router.ChangeAccess(ctx, customerUsername, true)
+	cancel()
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Pagamento aprovado, mas o MikroTik não confirmou a liberação"})
+		return
+	}
+	rollbackRouterAccess := true
+	defer func() {
+		if rollbackRouterAccess {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			_ = s.router.ChangeAccess(ctx, customerUsername, false)
+		}
+	}()
+	tx, err := s.db.Begin()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Não foi possível registrar a ativação; o acesso foi bloqueado novamente"})
+		return
+	}
+	defer tx.Rollback()
 	now := time.Now().UTC()
 	var duration int
 	if err := tx.QueryRow(`SELECT duration_days FROM plans WHERE id=?`, planID).Scan(&duration); err != nil {
@@ -651,8 +1089,8 @@ func (s *Server) confirmPayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expires := now.Add(time.Duration(duration) * 24 * time.Hour).Format(time.RFC3339)
-	if _, err := tx.Exec(`UPDATE payments SET status='CONFIRMED',txid=?,provider_reference=COALESCE(NULLIF(?,''),provider_reference),confirmed_at=?,updated_at=? WHERE id=?`,
-		in.TXID, in.ProviderReference, now.Format(time.RFC3339), now.Format(time.RFC3339), in.PaymentID); err != nil {
+	if _, err := tx.Exec(`UPDATE payments SET status='CONFIRMED',confirmed_at=?,updated_at=? WHERE id=?`,
+		now.Format(time.RFC3339), now.Format(time.RFC3339), paymentID); err != nil {
 		writeJSON(w, 500, map[string]any{"error": "Erro ao confirmar pagamento"})
 		return
 	}
@@ -670,8 +1108,9 @@ func (s *Server) confirmPayment(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": "Erro ao confirmar ativação"})
 		return
 	}
-	s.audit("SYSTEM", "", "PAYMENT_CONFIRMED", "payment", in.PaymentID, r.RemoteAddr, nil)
-	writeJSON(w, 200, map[string]any{"ok": true, "expiresAt": expires})
+	rollbackRouterAccess = false
+	s.audit("SYSTEM", "", "PAYMENT_CONFIRMED", "payment", paymentID, r.RemoteAddr, nil)
+	writeJSON(w, 200, map[string]any{"status": "CONFIRMED", "expiresAt": expires, "internetAllowed": true})
 }
 
 func (s *Server) expireSubscriptions(w http.ResponseWriter, r *http.Request) {
@@ -682,17 +1121,109 @@ func (s *Server) expireSubscriptions(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeAdmin(w, r) {
 		return
 	}
-	result, err := s.db.Exec(`UPDATE subscriptions SET status='EXPIRED',updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
-		WHERE status='ACTIVE' AND expires_at<=strftime('%Y-%m-%dT%H:%M:%SZ','now')`)
+	n, err := s.expireSubscriptionsNow(r.Context())
 	if err != nil {
-		writeJSON(w, 500, map[string]any{"error": "Erro ao expirar assinaturas"})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Não foi possível expirar e bloquear as assinaturas no MikroTik"})
 		return
 	}
-	_, _ = s.db.Exec(`UPDATE customers SET status='EXPIRED',updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
-		WHERE status='ACTIVE' AND expires_at<=strftime('%Y-%m-%dT%H:%M:%SZ','now')`)
-	n, _ := result.RowsAffected()
 	s.audit("SYSTEM", "", "SUBSCRIPTIONS_EXPIRED", "subscription", "", r.RemoteAddr, map[string]any{"affected": n})
 	writeJSON(w, 200, map[string]any{"expired": n})
+}
+
+func (s *Server) expireSubscriptionsNow(ctx context.Context) (int64, error) {
+	if s.router == nil {
+		return 0, routeros.ErrNotConfigured
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	rows, err := s.db.Query(`SELECT s.id,s.customer_id,c.username,
+		EXISTS(SELECT 1 FROM subscriptions live WHERE live.customer_id=s.customer_id AND live.status='ACTIVE' AND live.expires_at>?)
+		FROM subscriptions s JOIN customers c ON c.id=s.customer_id
+		WHERE s.status='ACTIVE' AND s.expires_at<=?`, now, now)
+	if err != nil {
+		return 0, err
+	}
+	type expiredSubscription struct {
+		id, customerID, username string
+		hasActive                bool
+	}
+	var expired []expiredSubscription
+	for rows.Next() {
+		var item expiredSubscription
+		if err := rows.Scan(&item.id, &item.customerID, &item.username, &item.hasActive); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		expired = append(expired, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	var count int64
+	for _, item := range expired {
+		if !item.hasActive {
+			callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			err := s.router.ChangeAccess(callCtx, item.username, false)
+			cancel()
+			if err != nil {
+				return count, fmt.Errorf("block expired customer %q: %w", item.username, err)
+			}
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return count, err
+		}
+		_, err = tx.Exec(`UPDATE subscriptions SET status='EXPIRED',updated_at=? WHERE id=? AND status='ACTIVE' AND expires_at<=?`, now, item.id, now)
+		if err == nil {
+			_, err = tx.Exec(`UPDATE customers SET status=CASE WHEN EXISTS(
+				SELECT 1 FROM subscriptions WHERE customer_id=? AND status='ACTIVE' AND expires_at>?
+			) THEN 'ACTIVE' ELSE 'EXPIRED' END,updated_at=? WHERE id=?`, item.customerID, now, now, item.customerID)
+		}
+		if err != nil {
+			_ = tx.Rollback()
+			return count, err
+		}
+		if err := tx.Commit(); err != nil {
+			return count, err
+		}
+		count++
+	}
+	return count, nil
+}
+
+func (s *Server) StartExpirationWorker(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		log.Printf("subscription expiration worker disabled: invalid interval %s", interval)
+		return
+	}
+	if s.router == nil {
+		log.Printf("subscription expiration worker disabled: %v", routeros.ErrNotConfigured)
+		return
+	}
+	go func() {
+		run := func() {
+			workCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer cancel()
+			if count, err := s.expireSubscriptionsNow(workCtx); err != nil {
+				log.Printf("subscription expiration failed: %v", err)
+			} else if count > 0 {
+				log.Printf("expired %d subscription(s)", count)
+			}
+		}
+		run()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				run()
+			}
+		}
+	}()
 }
 
 func (s *Server) audit(actorType, actorID, action, entityType, entityID, ip string, details any) {
