@@ -535,6 +535,10 @@ function AdminPlansTable({rows,onChanged}:{rows:AdminRecord[];onChanged:()=>void
         credentials:'include',
         body:JSON.stringify({priceCents:Math.round(value*100)}),
       });
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('O servidor não respondeu pela API do ErnestoNet. Verifique se o backend está em execução e se o proxy /api está configurado.');
+      }
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Não foi possível salvar o preço.');
       setMessage('Preço atualizado. O novo valor será usado nas próximas cobranças.');
