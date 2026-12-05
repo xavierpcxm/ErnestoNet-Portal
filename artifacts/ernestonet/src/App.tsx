@@ -17,14 +17,40 @@ function Brand() {
 
 function Shell({ children }: { children: ReactNode }) {
   const [location] = useLocation();
-  const [adminAuthenticated, setAdminAuthenticated] = useState(false);
-  useEffect(() => {
-    fetch('/api/auth/me', { credentials: 'include' })
-      .then(async (response) => response.ok ? response.json() : null)
-      .then((data) => setAdminAuthenticated(Boolean(data?.user?.role)))
-      .catch(() => setAdminAuthenticated(false));
-  }, []);
+  const [account, setAccount] = useState<{name:string;kind:'customer'|'admin';role?:string}|null>(null);
   const adminArea = location === '/admin' || location === '/instalacao';
+  useEffect(() => {
+    let active = true;
+    const refreshAccount = () => {
+      const endpoint = adminArea ? '/api/auth/me' : '/api/customer/me';
+      fetch(endpoint, { credentials: 'include' })
+        .then(async (response) => response.ok ? response.json() : null)
+        .then((data) => {
+          if (!active) return;
+          if (adminArea && data?.user?.role) {
+            setAccount({name:data.user.username,kind:'admin',role:data.user.role});
+          } else if (!adminArea && data?.customer?.name) {
+            setAccount({name:data.customer.name,kind:'customer'});
+          } else {
+            setAccount(null);
+          }
+        })
+        .catch(() => {
+          if (active) setAccount(null);
+        });
+    };
+    const handleSessionChange = () => refreshAccount();
+    window.addEventListener('ernestonet:session-change', handleSessionChange);
+    refreshAccount();
+    return () => {
+      active = false;
+      window.removeEventListener('ernestonet:session-change', handleSessionChange);
+    };
+  }, [adminArea]);
+  const adminAuthenticated = account?.kind === 'admin';
+  const accountSubtitle = account?.kind === 'admin'
+    ? account.role === 'MASTER' ? 'Cachorro mestre' : 'Administrador'
+    : 'Cliente';
   return <div className="app-shell">
     <header className="topbar">
       <Brand />
@@ -38,7 +64,10 @@ function Shell({ children }: { children: ReactNode }) {
           <Link href="/admin/login" className={`nav-link ${location === '/admin/login' || location === '/admin' ? 'active' : ''}`} data-testid="link-administrador">Administrador</Link>
         </>}
       </nav>
-      {adminArea && adminAuthenticated && <div className="local-pill" data-testid="status-local-only"><span className="local-dot"/><span>Área administrativa</span></div>}
+      {account && <div className={`account-badge ${account.kind}`} data-testid={`account-badge-${account.kind}`} aria-label={`${account.name}, ${accountSubtitle}`}>
+        <span className="account-dog"><img src={ernestonetMark} alt=""/></span>
+        <span className="account-identity"><strong>{account.name}</strong><small>{accountSubtitle}</small></span>
+      </div>}
     </header>
     {children}
     <footer className="page footer-note"><span>ErnestoNet · internet de bairro, sem complicação.</span><span>Sistema executado no MikroTik ou neste ambiente de desenvolvimento.</span></footer>
@@ -75,6 +104,7 @@ function AppPage() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Não foi possível entrar.');
+      window.dispatchEvent(new Event('ernestonet:session-change'));
       setMessage(mode === 'cadastro' ? 'Cadastro criado.' : 'Acesso confirmado.');
       navigate('/cliente');
     } catch (error) {
@@ -83,39 +113,50 @@ function AppPage() {
       setBusy(false);
     }
   }
+  function startPlanSignup() {
+    setMode('cadastro');
+    document.getElementById('acesso-cliente')?.scrollIntoView({
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+      block: 'center',
+    });
+  }
   return <Shell><main className="page">
     <section className="portal-hero">
-      <div>
-        <div className="eyebrow">Internet perto de casa · MikroTik HotSpot</div>
-        <h1>Conexão simples.<br/><span>Do seu jeito.</span></h1>
-        <p className="lede">Internet pré-paga para sua rotina. Veja seu plano, saiba por quanto tempo está válido e conecte seus aparelhos com clareza.</p>
+      <div className="hero-copy">
+        <div className="eyebrow">Internet de bairro · sem complicação</div>
+        <h1>Uma conexão<br/><span>fiel a você.</span></h1>
+        <p className="lede">Internet simples, prática e do seu jeito.</p>
         <div style={{display:'flex',gap:11,flexWrap:'wrap',marginTop:25}}>
-          <a className="btn" href="#plano" data-testid="button-ver-plano">Conhecer o plano <ArrowRight size={15}/></a>
-          <Link className="btn btn-outline" href="/cliente" data-testid="button-conta-exemplo">Ver conta de exemplo</Link>
+          <a className="btn" href="#plano" data-testid="button-ver-plano">Ver plano de 30 dias <ArrowRight size={15}/></a>
+          <Link className="btn btn-outline" href="/cliente" data-testid="button-conta-exemplo">Acessar minha conta</Link>
         </div>
-        <div className="hero-note"><ShieldCheck size={15}/> Sem letras miúdas. Confira validade e dispositivos antes de conectar.</div>
+        <div className="hero-note"><ShieldCheck size={15}/> Plano claro, validade definida e seus dispositivos sob controle.</div>
       </div>
-      <div className="hero-art" aria-label="Ilustração de sinal de internet chegando à vizinhança" data-testid="visual-sinal">
-        <div className="art-kicker">Conexão que acompanha você</div>
-        <div className="art-title">Um sinal.<br/>Várias boas<br/>conexões.</div>
-        <div className="signal-path"/><i className="signal-node node-one"/><i className="signal-node node-two"/><i className="signal-node node-three"/>
-        <div className="art-foot"><span>REDE DE BAIRRO</span><span>ERNESTONET / 01</span></div>
+      <div className="hero-art" role="img" aria-label="Mascote ErnestoNet: uma conexão fiel a você" data-testid="visual-sinal">
+        <div className="hero-art-mark"><img src={ernestonetMark} alt=""/></div>
+        <div className="hero-art-copy">
+          <div className="art-kicker">ERNESTONET · 30 DIAS</div>
+          <div className="art-title">Fiel à sua<br/>rotina.</div>
+          <div className="art-caption">Conectividade simples, com cuidado em cada detalhe.</div>
+        </div>
+        <div className="art-foot"><span>INTERNET DE BAIRRO</span><span>DESDE SEMPRE POR PERTO</span></div>
       </div>
     </section>
     <section className="portal-layout" id="plano">
       <div>
-        <div className="eyebrow">Um plano, sem surpresa</div>
-        <h2 style={{marginTop:10}}>Seu mês de internet, claro desde o começo.</h2>
-        <p className="lede" style={{fontSize:13}}>Escolha um período que combina com sua rotina. A validade começa conforme a configuração do operador no HotSpot.</p>
+        <div className="eyebrow">Seu plano ErnestoNet</div>
+        <h2 style={{marginTop:10}}>Tudo o que você precisa, sem surpresa.</h2>
+        <p className="lede" style={{fontSize:13}}>Um período simples, com preço e limite de dispositivos claros desde o começo.</p>
         <article className="plan-card" style={{marginTop:22}} data-testid="card-plano-30-dias">
-          <div className="eyebrow">Plano disponível</div>
-          <h2 style={{marginTop:12,marginBottom:0}}>{plans[0]?.name ?? 'ErnestoNet — 30 dias'}</h2>
-          <div className="plan-price" style={{fontSize:25}}>{plans[0] ? `R$ ${(plans[0].priceCents/100).toFixed(2).replace('.',',')}` : 'Preço indisponível'}</div>
+          <div className="plan-card-head"><div className="eyebrow">Plano disponível</div><span className="plan-period">{plans[0]?.durationDays ?? 30} DIAS</span></div>
+          <h2 style={{marginTop:15,marginBottom:0}}>{plans[0]?.name ?? 'ErnestoNet — 30 dias'}</h2>
+          <div className="plan-price" style={{fontSize:30}}>{plans[0] ? `R$ ${(plans[0].priceCents/100).toFixed(2).replace('.',',')}` : 'Preço indisponível'}<small>/ {plans[0]?.durationDays ?? 30} dias</small></div>
           <div className="plan-attrs"><span><Clock3 size={15}/> {plans[0]?.durationDays ?? 30} dias</span><span><Monitor size={15}/> Até {plans[0]?.maxDevices ?? 3} dispositivos</span></div>
-          <p style={{fontSize:10,color:'hsl(var(--muted-foreground))',margin:'18px 0 0',position:'relative',zIndex:1}}>Preço e condições vigentes do plano.</p>
+          <button className="btn plan-cta" type="button" onClick={startPlanSignup} data-testid="button-contratar-plano">Contratar plano <ArrowRight size={15}/></button>
+          <p style={{fontSize:10,color:'hsl(var(--muted-foreground))',margin:'14px 0 0',position:'relative',zIndex:1}}>Preço e condições vigentes do plano.</p>
         </article>
       </div>
-      <section className="panel form-panel">
+      <section className="panel form-panel" id="acesso-cliente">
         <div className="eyebrow">Acesso do cliente</div><h3 style={{marginTop:8}}>Entre na sua rede</h3>
         <p style={{fontSize:11,color:'hsl(var(--muted-foreground))',lineHeight:1.55}}>Acesse somente sua própria conta de cliente.</p>
         <div className="form-switch" role="tablist">
@@ -197,6 +238,7 @@ function ClientPage() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Não foi possível entrar.');
+      window.dispatchEvent(new Event('ernestonet:session-change'));
       await loadProfile();
     } catch (error) {
       setLoginError(error instanceof Error ? error.message : 'Falha ao entrar.');
@@ -206,6 +248,7 @@ function ClientPage() {
   }
   async function logoutCustomer() {
     await fetch('/api/customer/logout', {method:'POST',credentials:'include'});
+    window.dispatchEvent(new Event('ernestonet:session-change'));
     setProfile(null);
     navigate('/');
   }
@@ -696,6 +739,7 @@ function AdminPage() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Não foi possível entrar.');
       setAuthUser(data.user);
+      window.dispatchEvent(new Event('ernestonet:session-change'));
       navigate('/admin');
     } catch (error) {
       setLoginError(error instanceof Error ? error.message : 'Falha ao entrar.');
@@ -703,6 +747,7 @@ function AdminPage() {
   }
   async function logoutAdmin() {
     await fetch('/api/admin/logout', { method:'POST', credentials:'include' });
+    window.dispatchEvent(new Event('ernestonet:session-change'));
     setAuthUser(null);
   }
   if (authLoading) {
